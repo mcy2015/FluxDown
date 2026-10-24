@@ -10,7 +10,7 @@
  */
 import { browser } from "wxt/browser";
 import { defineContentScript } from "wxt/utils/define-content-script";
-import type { ContentMessage, HooksInfo, ProbeReply } from "@/background/protocol";
+import type { BrowserDownloadNotice, ContentMessage, HooksInfo, ProbeReply } from "@/background/protocol";
 import {
   EV_CONFIG,
   EV_MEDIA,
@@ -35,8 +35,10 @@ import {
 import { MediaTracker } from "@/page/media-tracker";
 import { compileBundled, createClassifier } from "@/rules/engine";
 import { createFloatButton, type FloatButtonController } from "@/ui/features/FloatButton";
+import { createDownloadNotice } from "@/ui/features/DownloadNotice";
 import { normalizeDashManifest, parseDashManifestText } from "@/utils/dash-manifest";
 import { isHttpUrl } from "@/utils/media-sniff";
+import { installErrorCapture } from "@/utils/error-log";
 import { sendAction } from "@/utils/messaging";
 import { isPageChange } from "@/utils/page-nav";
 import { normalizeHlsPlaylist } from "@/utils/hls-playlist";
@@ -83,25 +85,12 @@ function swallow(p: Promise<unknown>): void {
   });
 }
 
-/**
- * Firefox：把 MAIN world 钩子作为内联脚本插入页面。内联脚本在插入时同步执行，没有 load 事件可等；
- * 插入后即移除节点，钩子已装在页面全局上。
- */
-async function injectPageHooks(): Promise<void> {
-  const response = await fetch(browser.runtime.getURL("/page-hooks-main.js"));
-  if (!response.ok) throw new Error(`page hooks fetch failed: HTTP ${response.status}`);
-  const script = document.createElement("script");
-  script.text = await response.text();
-  (document.head ?? document.documentElement).append(script);
-  script.remove();
-}
-
 export default defineContentScript({
   matches: ["<all_urls>"],
   runAt: "document_start",
   allFrames: true,
-  // 浮钮样式只进 Shadow DOM（createShadowRootUi），不得注入页面
-  cssInjectionMode: "ui",
+  // 浮钮 / 下载提示样式构建期内联进脚本（ui/content-css.ts），只进 Shadow DOM，不得注入页面
+  cssInjectionMode: "manual",
   matchAboutBlank: true,
 
   async main(ctx) {
@@ -112,6 +101,7 @@ export default defineContentScript({
     const shared = globalThis as { __fluxdownSensorAlive?: () => boolean };
     if (!top && shared.__fluxdownSensorAlive?.() === true) return;
     shared.__fluxdownSensorAlive = () => !ctx.isInvalid;
+    installErrorCapture("content");
     // 收到 PageConfig 前用随包规则；之后换成用户实际生效的 classifier。
     let classify = compileBundled().classify;
 
@@ -388,6 +378,8 @@ export default defineContentScript({
 
     // ===== PageConfig：拉取并下发给 MAIN =====
     let float: FloatButtonController | null = null;
+    // 浏览器下载提示卡（仅顶层帧会收到消息，首次提示才挂载）
+    const downloadNotice = createDownloadNotice(ctx);
 
     function applyConfig(next: PageConfig): void {
       config = next;
@@ -568,6 +560,16 @@ export default defineContentScript({
           tracker.resendAll();
           return true;
         }
+        case "browserDownload": {
+          // 只有顶层帧显示；background 也只发 frameId 0
+          if (!top) return undefined;
+          const notice = message as BrowserDownloadNotice;
+          downloadNotice
+            .handle(notice)
+            .then((ok) => sendResponse({ ok }))
+            .catch(() => sendResponse({ ok: false }));
+          return true;
+        }
         default:
           return undefined;
       }
@@ -615,27 +617,19 @@ export default defineContentScript({
       browser.runtime.onMessage.removeListener(onMessage);
       domSniff.stop();
       tracker.stop();
+      downloadNotice.destroy();
       float?.destroy();
       window.clearTimeout(flushTimer);
       window.clearTimeout(hooksTimer);
     });
 
     // ===== 启动序列 =====
-    // 1. Firefox：MV2 不支持 world: MAIN，把 unlisted script 作为内联脚本注入页面环境。
-    //    不能用 WXT 的 injectScript：MV2 下它写 script.text 后还等 load 事件，内联脚本从不触发
-    //    load / error，main 会永远挂在这里——浮钮从不创建，配置要等后台 probe 兜底才拉取。
-    if (import.meta.env.FIREFOX) {
-      try {
-        await injectPageHooks();
-      } catch (e) {
-        console.warn("[FluxDown] Failed to inject page hooks:", e);
-      }
-    }
-
-    // 2. 浮钮
+    // MAIN world 钩子由清单声明式注入（page-hooks.content.ts，document_start），先于页面脚本运行；
+    // 本脚本无需注入或等待它，配置下发后经 hooks 握手确认。
+    // 1. 浮钮
     float = createFloatButton({ ctx, tracker, pageUrl: () => matchPageUrl(top) });
 
-    // 3. 拉取配置（之后 DOM 扫描 / 跟踪 / 浮钮才真正启用）
+    // 2. 拉取配置（之后 DOM 扫描 / 跟踪 / 浮钮才真正启用）
     await loadConfig();
   },
 });

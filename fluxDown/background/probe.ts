@@ -1,7 +1,7 @@
 /**
  * 页面探测的存活检测与恢复。
  *
- * sensor 是声明式内容脚本：Chrome 在扩展安装 / 更新 / 重载后不会给已打开的页面补注入，旧实例的
+ * sensor 是声明式内容脚本：浏览器在扩展安装 / 更新 / 重载后不会给已打开的页面补注入，旧实例的
  * 扩展上下文失效后整页只剩 webRequest 嗅探，所有候选都失去元素证据（「未关联」、标题错位）。
  *
  * 检测：sensor 每次拉配置都登记会话 sid（tab-state）。顶层帧没有会话的 http(s) 页面加载完成后，
@@ -14,6 +14,7 @@
 import { browser } from "wxt/browser";
 import type { ContentMessage, HooksInfo, ProbeReply, ProbeState } from "./protocol";
 import { getSession, markTabChanged, onTabChanged, registerSession, setSessionHooks, whenRestored } from "./tab-state";
+import { logWarn } from "@/utils/error-log";
 
 /** 触发后等待的时间：给正常加载的 sensor 留出登记窗口，并合并同一 tab 的连续触发。 */
 const CHECK_DELAY_MS = 1_000;
@@ -44,7 +45,7 @@ export function scheduleProbeCheck(tabId: number, delay = CHECK_DELAY_MS): void 
     tabId,
     setTimeout(() => {
       timers.delete(tabId);
-      probeTab(tabId).catch((e) => console.warn("[FluxDown] probe check failed:", e));
+      probeTab(tabId).catch((e) => logWarn("[FluxDown] probe check failed:", e));
     }, delay),
   );
 }
@@ -79,25 +80,16 @@ async function ping(tabId: number): Promise<ProbeReply | null> {
 }
 
 /**
- * 补注入：Chrome 先注入 MAIN 钩子（已有任何版本的钩子时它自己放弃安装），再注入 sensor；
- * Firefox（MV2，无 world: MAIN）只注入 sensor，由它照常注入页面钩子。页内面板（悬浮球）只在
- * 顶层帧，它失败不影响探测恢复。
+ * 补注入：先注入 MAIN 钩子（已有任何版本的钩子时它自己放弃安装），再注入 sensor，最后注入页内面板
+ * （悬浮球，只在顶层帧；它失败不影响探测恢复）。Chrome 与 Firefox（MV3）同用 scripting.executeScript。
  */
 async function inject(tabId: number): Promise<void> {
-  const scripting = browser.scripting;
-  if (scripting?.executeScript) {
-    const target = { tabId, allFrames: true };
-    await scripting.executeScript({ target, files: [HOOKS_FILE], world: "MAIN", injectImmediately: true });
-    await scripting.executeScript({ target, files: [SENSOR_FILE], injectImmediately: true });
-    await scripting
-      .executeScript({ target: { tabId, frameIds: [0] }, files: [PANEL_FILE] })
-      .catch((e) => console.warn("[FluxDown] panel reinjection failed:", e));
-    return;
-  }
-  await browser.tabs.executeScript(tabId, { file: SENSOR_FILE, allFrames: true, matchAboutBlank: true });
-  await browser.tabs
-    .executeScript(tabId, { file: PANEL_FILE })
-    .catch((e) => console.warn("[FluxDown] panel reinjection failed:", e));
+  const target = { tabId, allFrames: true };
+  await browser.scripting.executeScript({ target, files: [HOOKS_FILE], world: "MAIN", injectImmediately: true });
+  await browser.scripting.executeScript({ target, files: [SENSOR_FILE], injectImmediately: true });
+  await browser.scripting
+    .executeScript({ target: { tabId, frameIds: [0] }, files: [PANEL_FILE] })
+    .catch((e) => logWarn("[FluxDown] panel reinjection failed:", e));
 }
 
 function waitForSession(tabId: number): Promise<boolean> {
@@ -144,7 +136,7 @@ export async function probeTab(tabId: number): Promise<void> {
       await inject(tabId);
       recovered = await waitForSession(tabId);
     } catch (e) {
-      console.warn("[FluxDown] probe reinjection failed:", e);
+      logWarn("[FluxDown] probe reinjection failed:", e);
     }
     // 期间 tab 已开始加载新文档（reset 清了结论）：结论作废，交给新文档的 sensor
     if (outcomes.get(tabId) !== "recovering") return;
@@ -156,17 +148,26 @@ export async function probeTab(tabId: number): Promise<void> {
   }
 }
 
+/** 恢复各窗口的当前页；其余页面在被激活、产生媒体请求或打开面板时按需恢复。 */
+function recoverActiveTabs(): void {
+  browser.tabs
+    .query({ active: true })
+    .then((tabs) => {
+      for (const tab of tabs) if (tab.id !== undefined) scheduleProbeCheck(tab.id, 0);
+    })
+    .catch((e) => logWarn("[FluxDown] probe tabs query failed:", e));
+}
+
 /** 同步注册触发点；由 startBackground 调用一次。 */
 export function installProbe(): void {
-  // 扩展安装 / 更新 / 重载：已打开的页面里没有本版本的 sensor。先恢复各窗口的当前页，
-  // 其余页面在被激活、产生媒体请求或打开面板时按需恢复。
-  browser.runtime.onInstalled.addListener(() => {
-    browser.tabs
-      .query({ active: true })
-      .then((tabs) => {
-        for (const tab of tabs) if (tab.id !== undefined) scheduleProbeCheck(tab.id, 0);
-      })
-      .catch((e) => console.warn("[FluxDown] probe tabs query failed:", e));
+  // 扩展安装 / 更新 / 重载：已打开的页面里没有本版本的 sensor。
+  browser.runtime.onInstalled.addListener(recoverActiveTabs);
+  // Firefox MV3 的全站访问权限可被用户撤销后再授予：授予前补注入被拒、记为 unavailable 的页面
+  // 需要重新检查（声明式内容脚本只对之后加载的文档生效）。
+  browser.permissions?.onAdded?.addListener((permissions) => {
+    if (!permissions.origins?.includes("<all_urls>")) return;
+    for (const [tabId, outcome] of outcomes) if (outcome === "unavailable") outcomes.delete(tabId);
+    recoverActiveTabs();
   });
   browser.tabs.onActivated.addListener(({ tabId }) => scheduleProbeCheck(tabId));
   browser.tabs.onUpdated.addListener((tabId, changeInfo) => {

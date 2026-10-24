@@ -5,6 +5,7 @@ import { t } from "@/utils/i18n";
 import { nmhListTasks, nmhOpenFile, nmhRevealFile } from "@/utils/native-messaging";
 import type { TaskBrief } from "@/utils/native-messaging";
 import { loadSettings } from "@/utils/settings";
+import { logWarn } from "@/utils/error-log";
 
 // ──────────────────────────────────────────────────────────────
 // 任务面板：完成通知轮询（chrome.alarms）
@@ -36,7 +37,7 @@ async function ensureTaskPollAlarm(): Promise<void> {
       periodInMinutes: TASK_POLL_ALARM_PERIOD_MIN,
     });
   } catch (e) {
-    console.warn("[FluxDown] ensureTaskPollAlarm failed:", e);
+    logWarn("[FluxDown] ensureTaskPollAlarm failed:", e);
   }
 }
 
@@ -114,7 +115,7 @@ function extractTaskIdFromNotificationId(
 /**
  * 发出"任务已完成"桌面通知。
  * Chrome：带「打开文件」「打开文件夹」两个按钮（onButtonClicked 处理）。
- * Firefox（MV2 不支持 buttons）：降级为点击通知主体 = 打开文件夹
+ * Firefox（通知不支持 buttons）：降级为点击通知主体 = 打开文件夹
  * （onClicked 处理，见下方监听器）。
  */
 function notifyTaskCompleted(task: TaskBrief): void {
@@ -139,7 +140,7 @@ function notifyTaskCompleted(task: TaskBrief): void {
       browser.notifications.create(notificationId, opts as any),
     ).catch(() => {});
   } catch (e) {
-    console.warn("[FluxDown] notifyTaskCompleted: failed to create:", e);
+    logWarn("[FluxDown] notifyTaskCompleted: failed to create:", e);
   }
 }
 
@@ -218,7 +219,7 @@ export function installTaskListeners(): void {
   if (browser.notifications?.onClicked) {
     browser.notifications.onClicked.addListener((notificationId) => {
       // Chrome 下点击通知主体不做动作（两个按钮已覆盖打开文件/文件夹诉求）；
-      // Firefox MV2 不支持 buttons，点击主体降级为"打开文件夹"。
+      // Firefox 通知不支持 buttons，点击主体降级为"打开文件夹"。
       if (!import.meta.env.FIREFOX) return;
       const taskId = extractTaskIdFromNotificationId(notificationId);
       if (!taskId) return;
@@ -237,7 +238,7 @@ export function installTaskListeners(): void {
         return processTasksPollResult(result.tasks);
       })
       .catch((e) => {
-        console.warn("[FluxDown] task poll alarm handler failed:", e);
+        logWarn("[FluxDown] task poll alarm handler failed:", e);
       });
   });
 }
