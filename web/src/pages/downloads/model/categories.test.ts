@@ -60,6 +60,7 @@ describe('正则分类不吃 URL 兜底', () => {
     matchMode: 'regex',
     extensions: [],
     regexPattern: '^video-',
+    urlPattern: '',
     position: 0,
     visible: true,
     isBuiltin: false,
