@@ -162,7 +162,6 @@ impl ExtensionsView {
     ) -> impl IntoElement {
         self.ensure_market_loaded(window, cx);
         self.ensure_favorites_loaded(window, cx);
-        self.ensure_site_defaults_loaded(window, cx);
         let search = self.ensure_market_search(window, cx);
         self.schedule_ready_consents(window, cx);
         let query = search.read(cx).value().to_string();
@@ -258,7 +257,6 @@ impl ExtensionsView {
             } else {
                 list_card(installed, frame, cx)
             })
-            .children(self.render_site_defaults(frame, cx))
             .child(
                 v_flex()
                     .w_full()
@@ -858,6 +856,7 @@ impl ExtensionsView {
                                 open_plugin_detail(
                                     detail.clone(),
                                     detail_translator.clone(),
+                                    None,
                                     None,
                                     None,
                                     window,
@@ -1669,11 +1668,13 @@ impl ExtensionsView {
         let Some(plugin) = self.controller.plugin(identity) else {
             return;
         };
-        let detail = PluginDetail::from_plugin(plugin);
+        let mut detail = PluginDetail::from_plugin(plugin);
+        detail.stale = self.controller.is_stale();
         let translator = self.translator.read(cx).clone();
         let choices = plugin_choices(self.controller.plugins());
         let audit_translator = self.translator.clone();
         let port = self.controller.port().clone();
+        let archive_port = port.clone();
         let identity = identity.to_owned();
         let open_audit: OpenAudit = Rc::new(move |window, cx| {
             open_plugin_audit(
@@ -1690,6 +1691,7 @@ impl ExtensionsView {
             translator,
             Some(open_audit),
             Some(self.live_plugins.clone()),
+            Some(archive_port),
             window,
             cx,
         );

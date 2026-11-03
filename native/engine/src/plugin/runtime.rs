@@ -45,6 +45,8 @@ pub enum PluginEntryKind {
     Main,
     /// 拦截入口：`globalThis.intercept`。
     Intercept,
+    /// Pure archive callback: `globalThis.archive({fileName})`.
+    Archive,
 }
 
 // ---------------------------------------------------------------------------
@@ -72,6 +74,18 @@ pub struct ResolveRequest {
     /// 变体收敛静默取默认（不为 N 个子任务弹 N 个选择框）。引擎不解释具体格式，
     /// 由发起方（前端固定选择/引擎自动裂变）与插件约定（D5 契约）。
     pub resolver_item: String,
+}
+
+pub type ArchiveRequest = crate::model::ArchiveContext;
+
+/// Archive callback output; directory components are validated by the host.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ArchiveResult {
+    /// Relative path components below the task's authorized default directory.
+    pub directories: Vec<String>,
+    /// Legacy single-component output from existing plugins.
+    pub folder_name: String,
 }
 
 /// 一次平台登录动作。`action` 为 `begin`、`poll`、`cancel`、`logout` 或 `status`。
@@ -150,6 +164,9 @@ pub struct ResolveResult {
     /// fail-closed 强制）。仅初段解析（[`ResolveRequest::resolver_item`] 为空）
     /// 可返回；二段返回会被拒绝（防递归裂变）。`None` = 单直链旧语义。
     pub manifest: Option<ResolveManifest>,
+    /// Validated descriptive source metadata for classification.
+    pub archive_metadata: Option<crate::model::ArchiveMetadata>,
+
     /// 请求改写补丁（与拦截器 `prepare` 返回值同形），每次运行都重新应用，
     /// 失败即任务失败。`extraHeaders` 作为整表替换并入同一补丁。
     pub request: Option<crate::intercept::RequestPatch>,
@@ -166,6 +183,9 @@ pub struct ResolveManifest {
     /// 文件夹名/组名（gopeed `Res.Name` 同义）。空 = 由宿主用母任务文件名/
     /// 首个条目名兜底（引擎自动裂变路径的语义，见 `on_resolve_ready`）。
     pub name: String,
+    /// Root-level source classification hints shared by all manifest items.
+    pub archive_metadata: Option<crate::model::ArchiveMetadata>,
+
     /// 清单条目，1..=1000。
     pub items: Vec<ManifestItem>,
 }
@@ -691,12 +711,26 @@ pub trait HostEvents: Send + Sync {
     fn timer(&self, identity: &str, id: u32, delay: Duration);
     /// 取消尚未触发的定时器。
     fn timer_clear(&self, identity: &str, id: u32);
-    /// `flux.settings.update`。
+    /// `flux.settings.update()`，默认实现明确拒绝未配置的宿主。
     async fn settings_update(
         &self,
-        identity: &str,
-        entries: Vec<(String, String)>,
-    ) -> Result<(), PluginError>;
+        _identity: &str,
+        _entries: Vec<(String, String)>,
+    ) -> Result<(), PluginError> {
+        Err(PluginError::Runtime(
+            "plugin settings update is unsupported".to_string(),
+        ))
+    }
+    /// Retrieve or refresh this plugin's signed archive rule pack.
+    async fn archive_rules(
+        &self,
+        _identity: &str,
+        _refresh: bool,
+    ) -> Result<serde_json::Value, PluginError> {
+        Err(PluginError::Runtime(
+            "archive rule management is unsupported".to_string(),
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -733,6 +767,17 @@ pub trait ScriptRuntime: Send + Sync {
         budget: ExecutionBudget,
         host: HostContext,
     ) -> Result<Option<ResolveResult>, PluginError>;
+
+    /// 调用隔离的 `globalThis.archive(ctx)`：只注入 `bridge` 的日志能力
+    /// （`flux.logger` / `console`），不提供任何网络、存储、文件、任务或进程接口。
+    async fn invoke_archive(
+        &self,
+        plugin: &PluginScript,
+        req: ArchiveRequest,
+        settings_json: String,
+        bridge: Arc<dyn PluginBridge>,
+        budget: ExecutionBudget,
+    ) -> Result<Option<ArchiveResult>, PluginError>;
 
     /// 调用 `globalThis.intercept(ctx)`（下载拦截平面）。`Ok(None)` = 不改动；
     /// `Ok(Some(raw))` 为插件返回值的 JSON 文本。`long_running` 走外部工具信号量

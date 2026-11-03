@@ -112,6 +112,19 @@ export interface FluxYtdlp {
   run(spec: ToolSpec): Promise<ToolOutcome>;
 }
 
+/** Status of a publisher-signed archive classification rules pack. */
+export interface ArchiveRulesStatus {
+  sequence: number;
+  ruleCount: number;
+  lastCheckedAt: number | null;
+  lastUpdatedAt: number | null;
+  lastError: string | null;
+  updateUrl: string | null;
+  automaticUpdates: boolean;
+  /** Publisher key pinned by the manifest. */
+  publicKey: string;
+}
+
 // ---------------------------------------------------------------------------
 // HOST_PRELUDE (resident `main` script)
 // ---------------------------------------------------------------------------
@@ -132,7 +145,7 @@ export interface ViewEvent {
 }
 
 /** Navigation target: a built-in page, or an `activity` view of this plugin. */
-export type NavigateTarget = "downloads" | "rss" | "webhooks" | "share" | { view: string };
+export type NavigateTarget = "downloads" | "rss" | "webhooks" | { view: string };
 
 export interface ViewContext {
   /** Unique id of this open view session. */
@@ -340,6 +353,11 @@ export interface Flux {
   ffmpeg?: FluxFfmpeg;
   ffprobe?: FluxFfprobe;
   ytdlp?: FluxYtdlp;
+  /** Available only to archive-capable plugins with `contributes.archiveRules`. */
+  archiveRules?: {
+    status(): Promise<ArchiveRulesStatus>;
+    update(): Promise<ArchiveRulesStatus>;
+  };
 }
 
 /** The `flux` facade of the resident `main` script (received by `defineMain`). */
@@ -372,6 +390,32 @@ export interface ResolveContext {
   extraHeaders: Record<string, string>;
   /** Non-empty on the second stage of a manifest resolve (`<itemId>` or `<itemId>@<variantId>`). */
   resolverItem: string;
+}
+
+/** Root-level, source-provided archive hints; never credentials, URLs, or paths. */
+export interface ArchiveMetadata {
+  platform?: string;
+  mediaKind?: string;
+  creatorId?: string;
+  creatorName?: string;
+  seriesId?: string;
+  seriesTitle?: string;
+  collectionId?: string;
+  collectionTitle?: string;
+}
+
+/** `archive(ctx)` argument: the final file name (HLS/DASH: the predicted `<stem>.mp4`). */
+export interface ArchiveContext {
+  fileName: string;
+  metadata?: ArchiveMetadata;
+  isGroup?: boolean;
+}
+/** Archive destination: safe components relative to the task's authorized default directory. */
+export interface ArchiveResult {
+  /** At most 8 safe components; joined relative path is at most 180 UTF-8 bytes. */
+  directories?: string[];
+  /** Legacy single-category child result retained for existing plugins. */
+  folderName?: string;
 }
 
 export interface ResolveVariant {
@@ -414,7 +458,9 @@ export interface ResolveResult {
   /** Request overlay applied to this task's every run (same shape as the `prepare` result). */
   request?: RequestPatch;
   /** Multi-file listing; mutually exclusive with `url` / `variants` / `audioUrl`. */
-  manifest?: { name?: string; items: ManifestItem[] };
+  manifest?: { name?: string; items: ManifestItem[]; archiveMetadata?: ArchiveMetadata };
+  /** Root metadata shared by this resolver result and its manifest items. */
+  archiveMetadata?: ArchiveMetadata;
 }
 
 /** `authenticate(ctx)` argument. */
@@ -474,6 +520,8 @@ export type ResolveFn = (ctx: ResolveContext) => Awaitable<ResolveResult | null 
 export type AuthFn = (ctx: AuthContext) => Awaitable<AuthResult>;
 /** Returns the normalized subscription payload (at most 1000 items). */
 export type SubscribeFn = (ctx: SubscribeContext) => Awaitable<SubscribeResult>;
+/** Returns a subfolder name, or `null` / `undefined` for none (sync or async). */
+export type ArchiveFn = (ctx: ArchiveContext) => Awaitable<ArchiveResult | null | undefined>;
 
 // ---- Interceptor plane (manifest `interceptors`; entry `globalThis.intercept(ctx)`) ----
 
@@ -739,6 +787,8 @@ export interface HookHandlers {
 declare global {
   /** The plugin runtime facade. */
   const flux: Flux;
+  /** Archive entry (`contributes.archive`, `archive` permission); the sandbox has only `flux.settings`, `flux.logger` and `console`. */
+  function archive(ctx: ArchiveContext): Awaitable<ArchiveResult | null | undefined>;
   /**
    * Console routed to the plugin log. Declared as a plain variable: do not enable the DOM
    * lib in plugin projects (the QuickJS host has no DOM).

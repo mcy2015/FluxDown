@@ -13,9 +13,9 @@ use fluxdown_ui_theme::active_theme;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Edges, Entity, FocusHandle, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, Pixels, Render, ScrollEvent, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled, Task, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Task, WeakEntity, Window, div, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ElementExt as _, Icon, IconName, Sizable as _, Size, h_flex,
@@ -30,10 +30,7 @@ use crate::{
     UserStartIntent,
     batch::{MAX_IN_FLIGHT, coalesce_commands, retry_copy, retry_delay},
     components::{
-        conflict_badge::conflict_badge,
-        file_icon::task_file_icon,
-        share_badge::{badge_for, share_badge},
-        task_drag::DraggedTasks,
+        conflict_badge::conflict_badge, file_icon::task_file_icon, task_drag::DraggedTasks,
     },
     controller::DownloadsCommand,
     deletion::{MIN_BATCH_DELETE, split_local_deletes},
@@ -45,7 +42,6 @@ use crate::{
         format_bytes,
         group_tree::GroupMeta,
         row_order::{InteractionHold, RowOrder},
-        share::{ShareBlock, ShareRow, share_control},
         view_prefs::{
             DateBucket, HeaderAlign, SortDir, ViewDensity, ViewGroupBy, ViewPrefs, ViewSortKey,
             state_group_key,
@@ -88,6 +84,8 @@ const PAUSED_BAR_ALPHA: f32 = 0.4;
 const PENDING_DELETE_OPACITY: f32 = 0.4;
 /// 行悬停操作按钮边长。
 const ROW_ACTION_SIZE: f32 = 24.;
+/// 行悬停操作浮层左侧渐隐宽：盖住末列文字时软过渡，避免硬切。
+const ROW_ACTION_FADE: f32 = 16.;
 /// 舒适密度下文件图标相对 `icon.lg`（16）的倍数：24px，与双行文字块（约 34px）协调。
 const FILE_ICON_COMFORTABLE_SCALE: f32 = 1.5;
 /// 宽松密度下文件图标相对 `icon.lg` 的倍数：32px，与三行主列（名称 / 进度条 / 元信息）协调。
@@ -188,7 +186,8 @@ impl DownloadColumnKind {
             Self::Speed => 90.,
             Self::Eta => 84.,
             Self::Status => 140.,
-            Self::Created => 150.,
+            // `YYYY-MM-DD HH:MM:SS` + 左右内边距；过窄时秒位贴边，悬停操作条一盖就看不清。
+            Self::Created => 164.,
             Self::Protocol => 64.,
             Self::Source => 148.,
             Self::Queue => 88.,
@@ -203,7 +202,7 @@ impl DownloadColumnKind {
             Self::Speed => 72.,
             Self::Eta => 64.,
             Self::Status => 84.,
-            Self::Created => 140.,
+            Self::Created => 152.,
             Self::Protocol => 56.,
             Self::Source => 96.,
             Self::Queue => 72.,
@@ -447,12 +446,6 @@ pub(crate) struct TaskMenuFacts {
     pub(crate) is_seeding: bool,
     /// 已完成且做种已停止 / 达标（seeding_status 2..=7）、产物仍在：可继续（恢复做种）。
     pub(crate) can_resume_seeding: bool,
-    /// FluxMesh「分享」入口对本构建 / 宿主可见（FluxMesh可用且宿主提供了入口）；选区内一致。
-    pub(crate) share_visible: bool,
-    /// 本机当前可发起分享（已登录，或云端允许游客发起）。
-    pub(crate) share_can_send: bool,
-    /// 「停止共享」可用：宿主提供了入口，且该任务所属接收记录仍在共享（有记录 ID）。
-    pub(crate) stop_providing: bool,
 }
 
 /// 可「忽略插件重试」的插件失败错误消息前缀（引擎 `handle_resolve_ready`；二段解析任务
@@ -515,15 +508,6 @@ impl TaskMenuFacts {
     pub(crate) fn has_product_on_disk(&self) -> bool {
         self.is_local && self.state == TaskState::Completed && !self.file_missing
     }
-
-    /// 「分享」判定用的任务事实。
-    pub(crate) fn share_row(&self) -> ShareRow {
-        ShareRow {
-            is_local: self.is_local,
-            state: self.state,
-            file_missing: self.file_missing,
-        }
-    }
 }
 
 /// 由任务行计算菜单事实：右键菜单、应用菜单与详情面板按钮共用同一事实源。
@@ -544,11 +528,6 @@ pub(crate) fn task_menu_facts_for(store: &TaskStore, key: &RowKey) -> Option<Tas
         file_missing: row.is_file_missing(),
         is_seeding: row.is_seeding(),
         can_resume_seeding: row.can_resume_seeding(),
-        share_visible: store.share_entry_visible(),
-        share_can_send: store.share().can_send(),
-        stop_providing: key.is_local()
-            && store.share_host().stop_providing
-            && store.share().providing_record(key.task_id()).is_some(),
     })
 }
 
@@ -575,10 +554,6 @@ pub(crate) enum MenuEntry {
     CopyMagnet,
     /// 导出 .torrent 文件（单选；条件同 [`MenuEntry::CopyMagnet`]）。
     ExportTorrent,
-    /// 分享选中的已完成任务（`None` = 可点击；`Some(原因)` = 禁用并提示原因）。
-    Share(Option<ShareBlock>),
-    /// 停止共享已接收的文件（单选；条件见 [`TaskMenuFacts::stop_providing`]）。
-    StopProviding,
     Redownload,
     CopyUrl,
     MoveToQueue,
@@ -666,18 +641,6 @@ pub(crate) fn context_menu_items(selection: &[TaskMenuFacts]) -> Vec<MenuEntry> 
             && !task.is_torrent_sentinel
     }) {
         items.push(MenuEntry::Redownload);
-    }
-    if selection.first().is_some_and(|task| task.share_visible) {
-        let rows: Vec<ShareRow> = selection.iter().map(TaskMenuFacts::share_row).collect();
-        let control = share_control(true, selection[0].share_can_send, &rows);
-        if control.is_visible() {
-            items.push(MenuEntry::Share(control.block()));
-        }
-    }
-    if let [only] = selection
-        && only.stop_providing
-    {
-        items.push(MenuEntry::StopProviding);
     }
     items.push(MenuEntry::CopyUrl);
     if let [only] = selection
@@ -830,9 +793,17 @@ pub(crate) struct DownloadTableDelegate {
     /// 在右侧留白上挂行悬停操作（留白始终贴可视区右缘，横向滚动时按钮不随末列移出视口）。
     trailing_actions: Option<groups::Entity>,
     selection_anchor: Option<RowKey>,
-    /// 显式多选模式：仅 Cmd/Ctrl+点击或全选进入，普通单击 / 清空选择退出；
+    /// 显式多选模式：Cmd/Ctrl+点击、全选或划选多行进入，普通单击 / 清空选择退出；
     /// 行首复选框只在该模式且有选中项时显示（与 Web `multiSelect` 对齐）。
     multi_select: bool,
+    /// 左键按住拖过任务行时的划选；`None` 表示没有进行中的手势。
+    row_sweep: Option<RowSweep>,
+    /// 这次左键是否按在文件拖出把手上。行在捕获阶段清掉，把手在捕获阶段置位，
+    /// 行冒泡阶段的 [`Self::begin_row_sweep`] 读完即清。父捕获早于子捕获，所以不会
+    /// 把同一次按下的置位清掉；没被读走的残留由下一次按下的行捕获清掉。
+    press_on_file_handle: bool,
+    /// 划选已经改过选区，或文件拖放仍在进行：随后落到同一行的单击不再覆盖成单选。
+    suppress_sweep_click: bool,
     /// 已提交删除、尚未从列表消失的本地任务 id：行渲染时变淡，且不可再被选中 / 批量操作。
     pending_delete: HashSet<String>,
     filter: TableFilter,
@@ -907,6 +878,9 @@ impl DownloadTableDelegate {
             trailing_actions: None,
             selection_anchor: None,
             multi_select: false,
+            row_sweep: None,
+            press_on_file_handle: false,
+            suppress_sweep_click: false,
             pending_delete: HashSet::new(),
             filter: TableFilter::Download(DownloadFilter::ALL),
             query: String::new(),
@@ -1924,6 +1898,163 @@ impl DownloadTableDelegate {
         self.selection_anchor = Some(key);
     }
 
+    /// 划选落在 `[from, to]`（可见行下标，含端点）上的任务。`additive` 时并入 `base`。
+    /// 组行展开为其全部成员；目录行与分组标题不贡献任务。
+    pub(crate) fn apply_row_sweep(
+        &mut self,
+        from: usize,
+        to: usize,
+        additive: bool,
+        base: &HashSet<RowKey>,
+    ) {
+        let (start, end) = if from <= to { (from, to) } else { (to, from) };
+        let mut selected = if additive {
+            base.clone()
+        } else {
+            HashSet::new()
+        };
+        let mut anchor = None;
+        if start < self.visible.len() {
+            for ix in start..=end.min(self.visible.len().saturating_sub(1)) {
+                self.push_sweep_keys(ix, &mut selected, &mut anchor);
+            }
+        }
+        let multiple = selected.len() > 1 || (additive && !selected.is_empty());
+        self.selected_tasks = selected;
+        self.multi_select = multiple;
+        self.focused_group = None;
+        if let Some(anchor) = anchor {
+            self.selection_anchor = Some(anchor);
+        }
+    }
+
+    fn push_sweep_keys(
+        &self,
+        ix: usize,
+        selected: &mut HashSet<RowKey>,
+        anchor: &mut Option<RowKey>,
+    ) {
+        let ids: Vec<RowId> = match self.visible.get(ix) {
+            Some(VisibleRow::Task(id) | VisibleRow::Member { id, .. }) => vec![*id],
+            Some(VisibleRow::Group(group)) => self
+                .group_rows
+                .get(*group)
+                .map(|group| group.members.clone())
+                .unwrap_or_default(),
+            Some(VisibleRow::GroupDir { .. } | VisibleRow::GroupHeader { .. }) | None => return,
+        };
+        for id in ids {
+            let Some(row) = self.store.row(id) else {
+                continue;
+            };
+            if self.is_pending_delete(&row.key) {
+                continue;
+            }
+            let key = row.key.clone();
+            *anchor = Some(key.clone());
+            selected.insert(key);
+        }
+    }
+
+    /// 锚点所在可见行：任务行 / 成员行优先，否则是包含该成员的组行。
+    fn row_index_of_key(&self, key: &RowKey) -> Option<usize> {
+        let mut group_hit = None;
+        for (ix, row) in self.visible.iter().enumerate() {
+            match row {
+                VisibleRow::Task(id) | VisibleRow::Member { id, .. } => {
+                    if self.store.row(*id).is_some_and(|row| row.key == *key) {
+                        return Some(ix);
+                    }
+                }
+                VisibleRow::Group(group) => {
+                    if group_hit.is_none()
+                        && self.group_rows.get(*group).is_some_and(|group| {
+                            group
+                                .members
+                                .iter()
+                                .any(|id| self.store.row(*id).is_some_and(|row| row.key == *key))
+                        })
+                    {
+                        group_hit = Some(ix);
+                    }
+                }
+                VisibleRow::GroupDir { .. } | VisibleRow::GroupHeader { .. } => {}
+            }
+        }
+        group_hit
+    }
+
+    pub(super) fn begin_row_sweep(&mut self, row_ix: usize, event: &MouseDownEvent, cx: &App) {
+        let on_handle = self.press_on_file_handle;
+        self.press_on_file_handle = false;
+        self.suppress_sweep_click = false;
+        let modifiers = SelectModifiers::from_event(event.modifiers, cx);
+        // 文件名列的按下由把手截断，不会进到这里。其余列都是划选，不需要修饰键。
+        if classify_row_press(on_handle) == RowPress::FileDrag {
+            self.row_sweep = None;
+            return;
+        }
+        let mut origin_ix = row_ix;
+        if modifiers.shift
+            && let Some(anchor) = self.selection_anchor.clone()
+            && let Some(ix) = self.row_index_of_key(&anchor)
+        {
+            origin_ix = ix;
+        }
+        self.row_sweep = Some(RowSweep {
+            origin_ix,
+            origin_pos: event.position,
+            additive: modifiers.toggle,
+            base: if modifiers.toggle {
+                self.selected_tasks.clone()
+            } else {
+                HashSet::new()
+            },
+            active: false,
+        });
+    }
+
+    /// 指针移到 `row_ix`。返回选区是否变化。文件拖放进行时没有划选会话，本方法直接返回。
+    pub(super) fn drag_sweep_to(&mut self, row_ix: usize, event: &MouseMoveEvent) -> bool {
+        let Some(sweep) = self.row_sweep.as_mut() else {
+            return false;
+        };
+        if !sweep.active {
+            let delta = event.position - sweep.origin_pos;
+            if !sweep_past_slop(delta) {
+                return false;
+            }
+            sweep.active = true;
+            self.suppress_sweep_click = true;
+        }
+        let Some(sweep) = self.row_sweep.as_ref() else {
+            return false;
+        };
+        if !sweep.active {
+            return false;
+        }
+        let origin = sweep.origin_ix;
+        let additive = sweep.additive;
+        let base = sweep.base.clone();
+        let before = self.selected_tasks.clone();
+        self.apply_row_sweep(origin, row_ix, additive, &base);
+        self.selected_tasks != before
+    }
+
+    pub(super) fn finish_row_sweep(&mut self) {
+        self.row_sweep = None;
+    }
+
+    pub(super) fn note_file_drag_started(&mut self) {
+        self.suppress_sweep_click = true;
+    }
+
+    pub(super) fn take_sweep_suppress(&mut self, cx: &App) -> bool {
+        let suppressed = self.suppress_sweep_click || cx.has_active_drag();
+        self.suppress_sweep_click = false;
+        suppressed
+    }
+
     pub(crate) fn row_key_at(&self, row_ix: usize) -> Option<RowKey> {
         match self.visible.get(row_ix)? {
             VisibleRow::Task(id) | VisibleRow::Member { id, .. } => {
@@ -2056,6 +2187,25 @@ impl DownloadTableDelegate {
                 }
             })
             .collect()
+    }
+
+    /// 能拖出到系统文件管理器的行：本地、已完成、文件仍在，且不在删除中。
+    fn dragged_tasks(
+        &self,
+        task: &DownloadTaskView,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Option<DraggedTasks> {
+        if self.is_pending_delete(&task.key) || !task.has_local_file() {
+            return None;
+        }
+        Some(DraggedTasks {
+            anchor: task.key.clone(),
+            kind: task.kind,
+            name_fold: SharedString::from(task.name_fold.clone()),
+            name: SharedString::from(task.name.clone()),
+            table: cx.weak_entity(),
+            host: self.host.clone(),
+        })
     }
 
     pub(crate) fn toggle_group_collapsed(&mut self, key: &str) {
@@ -2225,12 +2375,15 @@ impl DownloadTableDelegate {
         );
         let toggle = cx.listener(move |table, _: &ClickEvent, _, cx| {
             cx.stop_propagation();
+            if table.delegate_mut().take_sweep_suppress(cx) {
+                return;
+            }
             table.delegate_mut().toggle_multi_select(key.clone());
             cx.notify();
         });
         if !checkbox_pinned {
             let tooltip = self.strings.select_task_tooltip.clone();
-            // 不拦截 mouse_down：从图标处仍可拖出文件；点击（未拖动）才进入多选。
+            // 选择列只负责点进多选。拖出文件只在文件名列，避免和图标点击抢手势。
             return div()
                 .id(("download-task-select-cell", row_ix))
                 .group(SELECT_CELL_GROUP)
@@ -2282,6 +2435,50 @@ impl DownloadTableDelegate {
                     .child(checkbox),
             )
             .into_any_element()
+    }
+
+    /// 文件名列。文件还在下载目录时，这一整列是拖出把手（任意方向，不用修饰键）。
+    /// 其他列的按下留给行划选。单击文件名仍选中该行。
+    fn render_file_name_cell(
+        &self,
+        row_ix: usize,
+        task: &DownloadTaskView,
+        depth: u8,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> AnyElement {
+        let body = if depth == 0 {
+            self.task_cell(DownloadColumnKind::FileName, task, cx)
+        } else {
+            let icon = task_file_icon(task, self.file_icon_size(cx), window, cx);
+            h_flex()
+                .size_full()
+                .min_w_0()
+                .gap(active_theme(cx).tokens().spacing.sm)
+                .when(depth > 1, |this| this.child(self.dir_member_indent(cx)))
+                .child(icon)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_file_cell(task, cx)),
+                )
+                .into_any_element()
+        };
+        let Some(dragged) = self.dragged_tasks(task, cx) else {
+            return body;
+        };
+        Self::arm_file_drag(
+            div()
+                .id(("download-name-drag", row_ix))
+                .size_full()
+                .min_w_0(),
+            dragged,
+            cx,
+        )
+        .child(body)
+        .into_any_element()
     }
 
     /// 文件名列：名称 + 双行密度的副标题（宽松密度用 [`Self::relaxed_meta`]，其余为
@@ -2383,42 +2580,6 @@ impl DownloadTableDelegate {
                 .child(self.status_label(task))
                 .into_any_element()
         };
-        // FluxMesh接收任务：状态文案旁挂来源角标（只对本机任务）；角标与文案各自省略，不撑宽列。
-        let share_active = matches!(
-            task.state,
-            TaskState::Pending | TaskState::Downloading | TaskState::Paused
-        );
-        let badge = task
-            .key
-            .is_local()
-            .then(|| {
-                self.store
-                    .share()
-                    .task(task.key.task_id())
-                    .and_then(|facts| badge_for(facts, share_active))
-            })
-            .flatten()
-            .map(|badge| {
-                share_badge(
-                    task.key.task_id(),
-                    badge,
-                    &self.strings,
-                    self.store.share_host().switch_bridge,
-                    self.store.share_host().open_usage,
-                    self.host.as_ref(),
-                    cx,
-                )
-            });
-        let first = match badge {
-            Some(badge) => h_flex()
-                .min_w_0()
-                .items_center()
-                .gap(theme.tokens().spacing.xs)
-                .child(primary)
-                .child(badge)
-                .into_any_element(),
-            None => primary,
-        };
         v_flex()
             .id(SharedString::from(format!(
                 "download-status-{}",
@@ -2428,7 +2589,7 @@ impl DownloadTableDelegate {
             .min_w_0()
             .justify_center()
             .font_features(tabular_numbers())
-            .child(first)
+            .child(primary)
             .when_some(detail.filter(|_| two_line), |this, detail| {
                 this.child(
                     div()
@@ -2577,8 +2738,8 @@ impl DownloadTableDelegate {
     /// 行悬停操作（挂在右侧留白列上，贴表格可视区右缘，横向滚动时不移出视口）：
     /// 暂停 / 继续 / 重试 / 打开 + 在文件夹中
     /// 显示；停靠详情面板未打开时再加「详情」（面板打开后单击行即切换详情，按钮多余），
-    /// 舒适与紧凑密度一致。底色与行悬停一致（选中时叠加选中色），除「详情」外点击不
-    /// 改变选中。
+    /// 舒适与紧凑密度一致。浮层用 surface 叠选中 / 悬停色的不透明底 + 左侧渐隐，避免盖住
+    /// 末列文字时透出；除「详情」外点击不改变选中。
     fn render_row_actions(&self, task: &DownloadTaskView, cx: &App) -> Option<AnyElement> {
         if self.is_pending_delete(&task.key) {
             return None;
@@ -2647,24 +2808,7 @@ impl DownloadTableDelegate {
                 })
                 .child(Icon::new(icon).size(extended.icon.md))
         });
-        Some(
-            h_flex()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                // 父节点是右侧留白列：浮层右缘对齐其左缘，即单元格可视区右缘。
-                .right(px(TABLE_TRAILING_GUTTER))
-                .gap(tokens.spacing.xxs)
-                .pl(tokens.spacing.xs)
-                .bg(extended.colors.row_hover)
-                .invisible()
-                .group_hover(ROW_GROUP, |style| style.visible())
-                .when(selected, |this| {
-                    this.child(div().absolute().inset_0().bg(tokens.colors.accent))
-                })
-                .children(buttons)
-                .into_any_element(),
-        )
+        Some(wrap_row_action_strip(selected, buttons, cx))
     }
 
     /// 分组头：xs 中等字重正文色标签 + 三级色计数，28 高内容贴底，行槽位多出的
@@ -2680,6 +2824,9 @@ impl DownloadTableDelegate {
     ) -> AnyElement {
         let key = key.to_owned();
         let on_click = cx.listener(move |table, _: &ClickEvent, _, cx| {
+            if table.delegate_mut().take_sweep_suppress(cx) {
+                return;
+            }
             let delegate = table.delegate_mut();
             delegate.toggle_group_collapsed(&key);
             delegate.refresh_view();
@@ -2699,7 +2846,7 @@ impl DownloadTableDelegate {
         let tokens = theme.tokens();
         let extended = theme.extended();
         let tertiary = extended.colors.text_tertiary;
-        div()
+        let row = div()
             .id(("download-group-header", row_ix))
             .size_full()
             .flex()
@@ -2739,8 +2886,8 @@ impl DownloadTableDelegate {
                             .text_color(tertiary)
                             .child(count.to_string()),
                     ),
-            )
-            .into_any_element()
+            );
+        Self::arm_row_sweep(row, row_ix, false, cx).into_any_element()
     }
 
     /// 选中集合 → 任务事实；选择滞后于存储事件时任一键缺失即返回 `None`。
@@ -2864,47 +3011,6 @@ impl DownloadTableDelegate {
                 FluxIcon::RotateCw,
                 Box::new(crate::actions::RedownloadSelected),
             ),
-            MenuEntry::Share(None) => menu.menu_with_icon(
-                self.strings.share.clone(),
-                FluxIcon::Share2,
-                Box::new(crate::actions::ShareSelected),
-            ),
-            MenuEntry::Share(Some(block)) => {
-                let label = self.strings.share.clone();
-                let reason = self.strings.share_disabled(block);
-                menu.item(
-                    PopupMenuItem::element(move |_, _| {
-                        let reason = reason.clone();
-                        div()
-                            .id("task-menu-share-disabled")
-                            .child(label.clone())
-                            .tooltip(move |window, cx| tooltip_view(reason.clone(), window, cx))
-                    })
-                    .icon(FluxIcon::Share2)
-                    .disabled(true),
-                )
-            }
-            MenuEntry::StopProviding => {
-                let (Some(host), Some(task_id)) = (
-                    self.host.clone(),
-                    selected.first().map(|key| key.task_id().to_owned()),
-                ) else {
-                    return menu;
-                };
-                menu.item(
-                    PopupMenuItem::new(self.strings.share_stop_providing.clone())
-                        .icon(FluxIcon::Share2)
-                        .on_click(move |_, window, cx| {
-                            let task_id = task_id.clone();
-                            let Ok(()) = host.update(cx, |view, cx| {
-                                view.share_stop_providing(&task_id, window, cx);
-                            }) else {
-                                // 视图已释放，结束这次回调而不再更新状态。
-                                return;
-                            };
-                        }),
-                )
-            }
             MenuEntry::CopyUrl => menu.menu_with_icon(
                 self.strings.copy_url.clone(),
                 FluxIcon::Copy,
@@ -3123,6 +3229,60 @@ impl DownloadTableDelegate {
             group_id,
             DownloadView::open_group_in_window,
         ))
+    }
+
+    /// `start`：这次按下可以开始划选。分组标题 / 目录行只跟踪经过，避免按下就改选区。
+    pub(super) fn arm_row_sweep(
+        row: Stateful<Div>,
+        row_ix: usize,
+        start: bool,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let row = if start {
+            row.capture_any_mouse_down(cx.listener(|table, event: &MouseDownEvent, _, _| {
+                if event.button == MouseButton::Left {
+                    table.delegate_mut().press_on_file_handle = false;
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |table, event: &MouseDownEvent, _, cx| {
+                    table.delegate_mut().begin_row_sweep(row_ix, event, cx);
+                }),
+            )
+        } else {
+            row
+        };
+        row.on_mouse_move(cx.listener(move |table, event: &MouseMoveEvent, _, cx| {
+            if table.delegate_mut().drag_sweep_to(row_ix, event) {
+                cx.notify();
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|table, _: &MouseUpEvent, _, _| {
+                table.delegate_mut().finish_row_sweep();
+            }),
+        )
+    }
+
+    /// 文件拖出把手：捕获阶段记下按下，冒泡阶段截断，行划选看不到这次按下。
+    /// gpui 超过约 2px 即启动拖放，方向不限，所以把手不能和划选共用一次移动。
+    fn arm_file_drag(
+        cell: Stateful<Div>,
+        dragged: DraggedTasks,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        cell.capture_any_mouse_down(cx.listener(|table, event: &MouseDownEvent, _, _| {
+            if event.button == MouseButton::Left {
+                table.delegate_mut().press_on_file_handle = true;
+            }
+        }))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_drag(dragged, |dragged, click_offset, _, cx| {
+            dragged.preview(click_offset, cx)
+        })
+        .external_drag_payload(|dragged: &DraggedTasks, _, cx| dragged.external_payload(cx))
     }
 }
 
@@ -3383,16 +3543,7 @@ impl TableDelegate for DownloadTableDelegate {
                 return div().id(("download-group-row", row_ix)).h(row_height);
             }
         };
-        let Some((key, drag_visual)) = self.store.row(id).map(|row| {
-            let drag_visual = row.has_local_file().then(|| {
-                (
-                    row.kind,
-                    SharedString::from(row.name_fold.clone()),
-                    SharedString::from(row.name.clone()),
-                )
-            });
-            (row.key.clone(), drag_visual)
-        }) else {
+        let Some(key) = self.store.row(id).map(|row| row.key.clone()) else {
             return div().id(("download-task-row", row_ix)).h(row_height);
         };
         let selected = self.selected_tasks.contains(&key);
@@ -3401,17 +3552,6 @@ impl TableDelegate for DownloadTableDelegate {
             theme.tokens().colors.accent,
             theme.components().task_row_radius,
         );
-        // 已完成且文件仍在下载目录的行可按住拖到系统文件管理器 / 桌面。
-        let dragged = drag_visual
-            .filter(|_| !pending)
-            .map(|(kind, name_fold, name)| DraggedTasks {
-                anchor: key.clone(),
-                kind,
-                name_fold,
-                name,
-                table: cx.weak_entity(),
-                host: self.host.clone(),
-            });
         // 双击：已完成打开文件，其余打开详情。独立于选择监听注册（普通闭包，不占用表格
         // 实体），这样 DownloadView 处理时可以自由读写表格状态。
         let activate = self.host.clone().filter(|_| !pending).map(|host| {
@@ -3431,7 +3571,7 @@ impl TableDelegate for DownloadTableDelegate {
         });
         self.trailing_actions = Some(groups::Entity::Task(id));
 
-        div()
+        let row = div()
             .id(("download-task-row", row_ix))
             .h(row_height)
             .group(ROW_GROUP)
@@ -3455,19 +3595,17 @@ impl TableDelegate for DownloadTableDelegate {
                     }),
             )
             .on_click(cx.listener(move |table, event: &ClickEvent, _, cx| {
+                if table.delegate_mut().take_sweep_suppress(cx) {
+                    return;
+                }
                 table.delegate_mut().select_task(
                     key.clone(),
                     SelectModifiers::from_event(event.modifiers(), cx),
                 );
                 cx.notify();
             }))
-            .when_some(activate, |this, activate| this.on_click(activate))
-            .when_some(dragged, |this, dragged| {
-                this.on_drag(dragged, |dragged, click_offset, _, cx| {
-                    dragged.preview(click_offset, cx)
-                })
-                .external_drag_payload(|dragged: &DraggedTasks, _, cx| dragged.external_payload(cx))
-            })
+            .when_some(activate, |this, activate| this.on_click(activate));
+        Self::arm_row_sweep(row, row_ix, true, cx)
     }
 
     fn render_td(
@@ -3514,27 +3652,10 @@ impl TableDelegate for DownloadTableDelegate {
         let Some(kind) = self.shown_column(col_ix).map(|column| column.kind) else {
             return div().into_any_element();
         };
-        if kind == DownloadColumnKind::FileName && depth > 0 {
-            // 组内成员：文件图标从选择列挪进文件名列（落在组行展开箭头的位置），整行比
-            // 组行右移一级；目录之下的成员再缩进一级。
-            let icon = task_file_icon(task, self.file_icon_size(cx), window, cx);
-            h_flex()
-                .size_full()
-                .min_w_0()
-                .gap(active_theme(cx).tokens().spacing.sm)
-                .when(depth > 1, |this| this.child(self.dir_member_indent(cx)))
-                .child(icon)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .child(self.render_file_cell(task, cx)),
-                )
-                .into_any_element()
-        } else {
-            self.task_cell(kind, task, cx)
+        if kind == DownloadColumnKind::FileName {
+            return self.render_file_name_cell(row_ix, task, depth, window, cx);
         }
+        self.task_cell(kind, task, cx)
     }
 
     /// 右侧留白与选择列内含的左侧留白对称；任务 / 组行在此挂行悬停操作（见
@@ -3611,6 +3732,38 @@ impl TableDelegate for DownloadTableDelegate {
             Some(VisibleRow::GroupDir { .. } | VisibleRow::GroupHeader { .. }) | None => menu,
         }
     }
+}
+
+/// 左键划选会话。文件名列的按下不进这里。
+struct RowSweep {
+    origin_ix: usize,
+    origin_pos: Point<Pixels>,
+    additive: bool,
+    base: HashSet<RowKey>,
+    active: bool,
+}
+
+/// 一次行内左键按下归谁。文件名列是拖出，其他列是划选；都不需要修饰键。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowPress {
+    /// 文件名列：任意方向交给平台文件拖放。
+    FileDrag,
+    /// 其余列：划选。
+    Sweep,
+}
+
+fn classify_row_press(on_file_name: bool) -> RowPress {
+    if on_file_name {
+        RowPress::FileDrag
+    } else {
+        RowPress::Sweep
+    }
+}
+
+fn sweep_past_slop(delta: Point<Pixels>) -> bool {
+    let dx = f32::from(delta.x);
+    let dy = f32::from(delta.y);
+    dx * dx + dy * dy > 36.
 }
 
 /// 单击选择时的修饰键语义：`toggle` = 平台次要键（macOS Cmd / 其他 Ctrl，运行期按 `App` 判定），
@@ -3855,6 +4008,54 @@ fn percent_label(progress: f32) -> SharedString {
     } else {
         SharedString::from(format!("{}%", percent.floor() as u32))
     }
+}
+
+/// 操作条不透明底色：与行选中 / 悬停叠色一致，避免半透明盖住「创建时间」等末列文字透出。
+fn row_action_strip_bg(selected: bool, cx: &App) -> Hsla {
+    let theme = active_theme(cx);
+    let surface = theme.tokens().colors.surface;
+    if selected {
+        surface.blend(theme.tokens().colors.accent)
+    } else {
+        surface.blend(theme.extended().colors.row_hover)
+    }
+}
+
+/// 把已拼好的操作按钮包进贴右缘的悬停浮层（不透明底 + 左侧渐隐）。
+///
+/// 父节点是右侧留白列：浮层右缘对齐其左缘，即单元格可视区右缘；横向滚动时不移出视口。
+pub(super) fn wrap_row_action_strip(
+    selected: bool,
+    buttons: impl IntoIterator<Item = impl IntoElement>,
+    cx: &App,
+) -> AnyElement {
+    let tokens = active_theme(cx).tokens();
+    let strip_bg = row_action_strip_bg(selected, cx);
+    h_flex()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right(px(TABLE_TRAILING_GUTTER))
+        .gap(tokens.spacing.xxs)
+        .pl(tokens.spacing.xs)
+        .bg(strip_bg)
+        .invisible()
+        .group_hover(ROW_GROUP, |style| style.visible())
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(-ROW_ACTION_FADE))
+                .w(px(ROW_ACTION_FADE))
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(strip_bg.opacity(0.), 0.),
+                    linear_color_stop(strip_bg, 1.),
+                )),
+        )
+        .children(buttons)
+        .into_any_element()
 }
 
 /// 单行元信息单元格（xs）；数字列右对齐并用等宽数字。
@@ -4276,9 +4477,10 @@ mod tests {
     use fluxdown_ui_i18n::{I18nCatalog, I18nError};
 
     use super::{
-        DownloadColumnKind, DownloadTableDelegate, DownloadsCommand, RowAction, SelectModifiers,
-        SelectionSummary, TableFilter, ToolbarCommand, VisibleRow, group_by_key, is_seeding_row,
-        percent_label, row_actions, seeding_upload_speed, task_command,
+        DownloadColumnKind, DownloadTableDelegate, DownloadsCommand, RowAction, RowPress,
+        SelectModifiers, SelectionSummary, TableFilter, ToolbarCommand, VisibleRow,
+        classify_row_press, group_by_key, is_seeding_row, percent_label, row_actions,
+        seeding_upload_speed, task_command,
     };
     use crate::{
         model::{
@@ -4812,6 +5014,25 @@ mod tests {
         );
         assert_eq!(delegate.selected_tasks.len(), 4);
         Ok(())
+    }
+
+    #[test]
+    fn drag_sweep_selects_the_closed_row_span_and_can_add() -> Result<(), I18nError> {
+        let mut delegate = delegate(&[1, 1, 1, 1])?;
+        delegate.apply_row_sweep(0, 2, false, &HashSet::new());
+        assert_eq!(delegate.selected_tasks.len(), 3);
+        assert!(delegate.in_multi_select());
+        let kept = delegate.selected_tasks.clone();
+        delegate.apply_row_sweep(3, 3, true, &kept);
+        assert_eq!(delegate.selected_tasks.len(), 4);
+        Ok(())
+    }
+
+    /// 文件名列是拖出，其他列是划选。两种都不用修饰键。
+    #[test]
+    fn file_name_column_drags_the_file_and_other_columns_sweep() {
+        assert_eq!(classify_row_press(true), RowPress::FileDrag);
+        assert_eq!(classify_row_press(false), RowPress::Sweep);
     }
 
     fn width_of(delegate: &DownloadTableDelegate, kind: DownloadColumnKind) -> Option<f32> {
@@ -5718,7 +5939,7 @@ mod tests {
 #[cfg(test)]
 mod context_menu_tests {
     use super::{
-        MenuEntry, PLUGIN_ERROR_PREFIX, ShareBlock, TaskMenuFacts, context_menu_items, is_bt_url,
+        MenuEntry, PLUGIN_ERROR_PREFIX, TaskMenuFacts, context_menu_items, is_bt_url,
         is_replaceable_url, task_menu_entries,
     };
     use crate::model::TaskState;
@@ -5737,103 +5958,12 @@ mod context_menu_tests {
             file_missing: false,
             is_seeding: false,
             can_resume_seeding: false,
-            share_visible: false,
-            share_can_send: true,
-            stop_providing: false,
         }
     }
 
     #[test]
     fn empty_selection_has_no_menu_items() {
         assert!(context_menu_items(&[]).is_empty());
-    }
-
-    fn share_task(is_local: bool, state: TaskState) -> TaskMenuFacts {
-        TaskMenuFacts {
-            share_visible: true,
-            ..task(is_local, state)
-        }
-    }
-
-    #[test]
-    fn stop_providing_entry_needs_a_single_providing_task() {
-        let providing = TaskMenuFacts {
-            stop_providing: true,
-            ..task(true, TaskState::Completed)
-        };
-        let has_entry = |selection: &[TaskMenuFacts]| {
-            task_menu_entries(selection, false, 0).contains(&MenuEntry::StopProviding)
-        };
-        assert!(has_entry(&[providing]));
-        // 宿主未注入入口 / 记录已不在共享：事实为 false，不出现。
-        assert!(!has_entry(&[task(true, TaskState::Completed)]));
-        // 多选不出现（即使每个任务都在共享）。
-        assert!(!has_entry(&[providing, providing]));
-        assert!(!has_entry(&[providing, task(true, TaskState::Completed)]));
-        // 与「分享」入口互不依赖：FluxMesh分享入口隐藏时仍可停止共享。
-        assert!(!providing.share_visible);
-        assert!(
-            !task_menu_entries(&[providing], false, 0)
-                .iter()
-                .any(|entry| matches!(entry, MenuEntry::Share(_)))
-        );
-    }
-
-    #[test]
-    fn share_entry_is_hidden_unless_host_and_share_are_available() {
-        let items = context_menu_items(&[task(true, TaskState::Completed)]);
-        assert!(!items.iter().any(|e| matches!(e, MenuEntry::Share(_))));
-        let items = task_menu_entries(&[task(true, TaskState::Completed)], false, 0);
-        assert!(!items.iter().any(|e| matches!(e, MenuEntry::Share(_))));
-    }
-
-    #[test]
-    fn share_entry_is_enabled_only_for_completed_local_files_that_exist() {
-        let share = |selection: &[TaskMenuFacts]| {
-            context_menu_items(selection)
-                .into_iter()
-                .find(|entry| matches!(entry, MenuEntry::Share(_)))
-        };
-        assert_eq!(
-            share(&[share_task(true, TaskState::Completed)]),
-            Some(MenuEntry::Share(None))
-        );
-        assert_eq!(
-            share(&[share_task(true, TaskState::Downloading)]),
-            Some(MenuEntry::Share(Some(ShareBlock::Incomplete)))
-        );
-        let mut missing = share_task(true, TaskState::Completed);
-        missing.file_missing = true;
-        assert_eq!(
-            share(&[missing]),
-            Some(MenuEntry::Share(Some(ShareBlock::Missing)))
-        );
-        assert_eq!(
-            share(&[share_task(false, TaskState::Completed)]),
-            Some(MenuEntry::Share(Some(ShareBlock::Remote)))
-        );
-        let mut signed_out = share_task(true, TaskState::Completed);
-        signed_out.share_can_send = false;
-        assert_eq!(
-            share(&[signed_out]),
-            Some(MenuEntry::Share(Some(ShareBlock::SignedOut)))
-        );
-    }
-
-    #[test]
-    fn share_entry_uses_intersection_semantics_for_multi_select() {
-        let done = share_task(true, TaskState::Completed);
-        let paused = share_task(true, TaskState::Paused);
-        let share = |selection: &[TaskMenuFacts]| {
-            task_menu_entries(selection, false, 0)
-                .into_iter()
-                .find(|entry| matches!(entry, MenuEntry::Share(_)))
-        };
-        assert_eq!(share(&[done, done]), Some(MenuEntry::Share(None)));
-        assert_eq!(
-            share(&[done, paused]),
-            Some(MenuEntry::Share(Some(ShareBlock::Selection)))
-        );
     }
 
     #[test]

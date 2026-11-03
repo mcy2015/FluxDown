@@ -171,6 +171,17 @@ pub trait TaskInterceptor: Send + Sync {
     fn entries(&self) -> &[InterceptorEntry];
     /// 任务持久化的原始 URL。
     fn source_url(&self) -> &str;
+    /// Whether an enabled archive callback is available.
+    fn has_archivers(&self) -> bool {
+        false
+    }
+    /// Resolve relative archive directory components using source metadata and group context.
+    async fn archive_directories(
+        &self,
+        _context: crate::model::ArchiveContext,
+    ) -> Result<Option<crate::model::ArchiveDirectories>, String> {
+        Ok(None)
+    }
     /// 任务当前出口变化（见 [`sync_egress`]）；之后的调用按它选插件请求出口。未同步过的
     /// 拦截器（元数据探测、失败阶段）按全局规则 + 全局模式。
     fn set_egress(&self, _egress: TaskEgressView) {}
