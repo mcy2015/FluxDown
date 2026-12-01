@@ -10,8 +10,10 @@ name: Docker Publish
 # so no QEMU step is required either way.
 #
 # Version note: FLUXDOWN_APP_VERSION = nearest upstream *app* release tag (v*)
-# reachable from HEAD (git describe --match 'v*'; plugin-sdk-* 等非应用 tag 不算),
-# so the in-app "new version available" banner fires
+# reachable from HEAD (git describe --match 'v*'; plugin-sdk-* 等非应用 tag 不算;
+# v*-rc.* preview tags are cut from upstream main too, so they are excluded — otherwise
+# `cut -d-` would promote an rc to a release number and the banner would stay silent
+# once the stable lands), so the in-app "new version available" banner fires
 # exactly when upstream has released something this fork hasn't synced yet —
 # flip it off by syncing the fork and pushing a fresh build. Falls back to
 # 0.0.<run_number> only if no tag is reachable (never expected).
@@ -41,7 +43,7 @@ jobs:
         id: version
         run: |
           git fetch https://github.com/zerx-lab/FluxDown.git '+refs/tags/*:refs/tags/*'
-          version=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null | sed 's/^v//' | cut -d- -f1)
+          version=$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-rc*' 2>/dev/null | sed 's/^v//' | cut -d- -f1)
           if [ -z "$version" ]; then version="0.0.${{ github.run_number }}"; fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Resolved version: $version"
