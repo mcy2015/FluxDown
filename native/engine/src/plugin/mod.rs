@@ -36,22 +36,33 @@ pub mod consent;
 #[cfg(test)]
 mod consent_tests;
 pub mod dependencies;
+mod diagnostic;
+pub mod images;
 pub mod install;
 pub mod manager;
 pub mod manifest;
 pub mod market;
 mod package_revision;
 pub mod page_scripts;
+#[cfg(test)]
+mod private_install_tests;
 pub mod quickjs;
 pub mod quickjs_host;
 pub mod runtime;
 pub mod semver;
+mod setting_localization;
 pub mod sniff_pack;
+#[cfg(test)]
+mod sync_state_tests;
 mod tool_path;
+pub use diagnostic::PluginFailureDiagnostic;
 pub use manager::routing;
-pub use manager::{DisabledReason, LoadedPlugin, PluginInfo, PluginLoadStatus, PluginManager};
+pub use manager::{
+    DisabledReason, LoadedPlugin, PluginInfo, PluginLoadStatus, PluginManager, PluginOrigin,
+    REMOVAL_KEY_PREFIX, SOURCE_PRIVATE,
+};
 pub use manifest::{PluginManifest, SettingField, SettingType, SettingWidget, SubscriptionDecl};
-pub use market::{MarketClient, MarketEntry, MarketError, MarketIndex};
+pub use market::{MarketClient, MarketEntry, MarketError, MarketIndex, install_private_package};
 pub use runtime::{
     AuthRequest, AuthResult, CancelReason, ExecutionBudget, HostCall, HostEvents, HostFuture,
     HostReply, ManifestItem, ManifestVariant, PluginBridge, PluginError, PluginEvent, PluginHost,

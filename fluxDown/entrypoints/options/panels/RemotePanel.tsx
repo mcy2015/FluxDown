@@ -5,9 +5,11 @@ import { Button } from "@/ui/components/Button";
 import { TextInput } from "@/ui/components/TextInput";
 import { showToast } from "@/ui/components/Toast";
 import { useT } from "@/ui/i18n";
+import { REMOTE_MANAGEMENT_UNAVAILABLE } from "@/utils/remote-server";
 import { verifyRemoteSettings, type RemoteMode } from "@/utils/settings";
 import { refreshSettings, settings, updateSettings } from "../lib/store";
 import { PanelShell, SettingRow } from "../parts";
+import { ManualServers } from "./ManualServers";
 
 export function RemotePanel(): JSX.Element | null {
   const t = useT();
@@ -51,6 +53,10 @@ export function RemotePanel(): JSX.Element | null {
       await updateSettings({ remoteUrl, remoteToken: token });
       const result = await verifyRemoteSettings({ remoteUrl, remoteToken: token });
       const ok = result.success;
+      if (result.message === REMOTE_MANAGEMENT_UNAVAILABLE) {
+        setTestResult(`${t("remote.testManagementUnavailable")} ${t("remote.managementUnavailableHint")}`);
+        return;
+      }
       const text = ok
         ? t("remote.testSuccess", { app: result.app || "FluxDown", version: result.version || "" })
         : testErrorMessage(result.message);
@@ -70,25 +76,6 @@ export function RemotePanel(): JSX.Element | null {
 
   return (
     <PanelShell title={t("options.nav.remote")}>
-      <SettingRow title={t("remote.mode")} desc={modeDesc}>
-        <select
-          class="fd-select opt-fill"
-          value={s.remoteMode}
-          aria-label={t("remote.mode")}
-          onChange={(e) => void updateSettings({ remoteMode: e.currentTarget.value as RemoteMode })}
-        >
-          <option value="off" selected={s.remoteMode === "off"}>
-            {t("remote.modeOff")}
-          </option>
-          <option value="fallback" disabled={!verified} selected={s.remoteMode === "fallback"}>
-            {t("remote.modeFallback")}
-          </option>
-          <option value="always" disabled={!verified} selected={s.remoteMode === "always"}>
-            {t("remote.modeAlways")}
-          </option>
-        </select>
-      </SettingRow>
-
       <SettingRow title={t("remote.serverUrl")} desc={t("options.remoteDesc")}>
         <TextInput
           value={url}
@@ -122,6 +109,27 @@ export function RemotePanel(): JSX.Element | null {
           {t("remote.testConnection")}
         </Button>
       </SettingRow>
+
+      {/* 模式依赖上方连接验证，放在验证之后：自上而下 填地址 → 测试 → 选模式 */}
+      <SettingRow title={t("remote.mode")} desc={modeDesc}>
+        <select
+          class="fd-select opt-fill"
+          value={s.remoteMode}
+          aria-label={t("remote.mode")}
+          onChange={(e) => void updateSettings({ remoteMode: e.currentTarget.value as RemoteMode })}
+        >
+          <option value="off" selected={s.remoteMode === "off"}>
+            {t("remote.modeOff")}
+          </option>
+          <option value="fallback" disabled={!verified} selected={s.remoteMode === "fallback"}>
+            {t("remote.modeFallback")}
+          </option>
+          <option value="always" disabled={!verified} selected={s.remoteMode === "always"}>
+            {t("remote.modeAlways")}
+          </option>
+        </select>
+      </SettingRow>
+      <ManualServers />
     </PanelShell>
   );
 }

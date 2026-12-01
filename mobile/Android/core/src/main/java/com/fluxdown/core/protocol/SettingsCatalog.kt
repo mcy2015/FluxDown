@@ -50,12 +50,16 @@ sealed interface Normalized {
 object SettingsCatalog {
     val fileExistsBehaviors = listOf("rename", "overwrite", "skip", "ask")
     val fileMissingActions = listOf("keep", "delete")
+    val hashAlgorithms = listOf("md5", "sha1", "sha256", "sha512")
     val btSeedTimeUnits = listOf("minutes", "hours", "days")
     val btSeedLimitOperators = listOf("or", "and")
     val btGuardModes = listOf("off", "observe", "enforce")
     val btGuardDownloadingActions = listOf("observe", "throttle", "choke", "ban")
     val btSeedThenActions = listOf("stop", "delete", "delete_files")
     val btMseModes = listOf("disabled", "enabled", "forced")
+    val btPieceOrders = listOf("rarest", "sequential")
+    val btUtpCongestions = listOf("ledbat", "cubic")
+    val btProxySources = listOf("manual", "system")
     val proxyModes = listOf("none", "system", "manual", "auto")
     val proxyTypes = listOf("http", "https", "socks4", "socks5")
     val themeModes = listOf("system", "light", "dark")
@@ -80,6 +84,7 @@ object SettingsCatalog {
         daemon("default_save_dir", text, ""),
         daemon("default_segments", int(0, 512), "0"),
         daemon("auto_max_connections", int(0, 128), "16"),
+        daemon("cdn_crowd_enabled", bool, "true"),
         daemon("cdn_multi_enabled", bool, "false"),
         daemon("cdn_max_nodes", int(0, 8), "0"),
         daemon("multi_nic_enabled", bool, "false"),
@@ -93,11 +98,15 @@ object SettingsCatalog {
         daemon("dedup_same_url", bool, "false"),
         daemon("file_exists_behavior", choice(fileExistsBehaviors), "rename"),
         daemon("file_missing_action", choice(fileMissingActions), "keep"),
-        daemon("completed_record_retention_days", int(0, 3650), "0"),
+        daemon("completed_record_retention_days", int(-1, 3650), "0"),
         daemon("idle_file_scan", bool, "false"),
+        daemon("hash_after_download", bool, "false"),
+        daemon("hash_algorithm", choice(hashAlgorithms), "sha256"),
         daemon("global_user_agent", text, ""),
+        daemon("site_request_headers", text, ""),
         daemon("default_queue_id", text, ""),
         daemon("domain_conn_caps", readOnly, ""),
+        daemon("data_epoch", readOnly, ""),
         // BT
         daemon("bt_enabled", bool, "true"),
         daemon("bt_enable_dht", bool, "true"),
@@ -106,11 +115,30 @@ object SettingsCatalog {
         daemon("bt_port_start", int(1, 65_535), "6881"),
         daemon("bt_port_end", int(1, 65_535), "6891"),
         daemon("bt_mse_mode", choice(btMseModes), "enabled"),
+        daemon("bt_upload_slots", int(0, 512), "0"),
         daemon("bt_custom_trackers", text, ""),
+        daemon("bt_piece_order", choice(btPieceOrders), "rarest"),
+        daemon("bt_first_last_pieces_first", bool, "false"),
+        daemon("bt_selection_auto_default", bool, "true"),
         daemon("bt_tracker_sub_enabled", bool, "true"),
         daemon("bt_tracker_sub_urls", text, ""),
         daemon("bt_tracker_sub_cache", readOnly, ""),
         daemon("bt_tracker_sub_updated_at", readOnly, "0"),
+        // BT 连接 / 汇报策略 / 代理 / I2P（设备本地，不进云同步目录）
+        daemon("bt_enable_lsd", bool, "true"),
+        daemon("bt_utp_congestion", choice(btUtpCongestions), "ledbat"),
+        daemon("bt_max_connections", int(0, 65_535), "0"),
+        daemon("bt_max_connections_per_torrent", int(1, 4096), "512"),
+        daemon("bt_enable_webseed", bool, "true"),
+        daemon("bt_announce_all_tiers", bool, "true"),
+        daemon("bt_announce_all_trackers", bool, "true"),
+        daemon("bt_proxy_enabled", bool, "false"),
+        daemon("bt_proxy_source", choice(btProxySources), "manual"),
+        daemon("bt_proxy_peers", bool, "true"),
+        daemon("bt_i2p_enabled", bool, "false"),
+        daemon("bt_i2p_sam_host", text, "127.0.0.1"),
+        daemon("bt_i2p_sam_port", int(1, 65_535), "7656"),
+        daemon("bt_i2p_mixed", bool, "false"),
         daemon("bt_seed_enabled", bool, "true"),
         daemon("bt_auto_reseed", bool, "true"),
         daemon("bt_seed_max_active", int(0, MAX), "0"),
@@ -128,9 +156,9 @@ object SettingsCatalog {
         daemon("bt_guard_rule_rerequest", choice(btGuardModes), "observe"),
         daemon("bt_guard_rule_rewind", choice(btGuardModes), "observe"),
         daemon("bt_guard_rule_lag", choice(btGuardModes), "observe"),
-        daemon("bt_guard_rule_fingerprint", choice(btGuardModes), "observe"),
+        daemon("bt_guard_rule_fingerprint", choice(btGuardModes), "enforce"),
         daemon("bt_guard_cloud_mode", choice(btGuardModes), "observe"),
-        daemon("bt_guard_excess_ratio_pct", int(110, 1000), "200"),
+        daemon("bt_guard_excess_ratio_pct", int(110, 2000), "200"),
         daemon("bt_guard_min_torrent_mib", int(0, 1_048_576), "64"),
         daemon("bt_guard_rewind_tolerance_pct", int(0, 100), "7"),
         daemon("bt_guard_throttle_kib", int(1, 1_048_576), "32"),
@@ -141,6 +169,7 @@ object SettingsCatalog {
         daemon("bt_guard_skip_lan", bool, "true"),
         daemon("bt_guard_ipv6_prefix", int(48, 128), "64"),
         daemon("bt_guard_filter_urls", text, ""),
+        daemon("bt_guard_client_rules", text, ""),
         daemon("bt_guard_cloud_enabled", bool, "true"),
         daemon("bt_guard_report_enabled", bool, "false"),
         // ED2K
@@ -153,6 +182,8 @@ object SettingsCatalog {
         daemon("ed2k_server_sub_cache", readOnly, ""),
         daemon("ed2k_server_sub_updated_at", readOnly, "0"),
         daemon("ed2k_nodes_dat_url", text, ""),
+        daemon("ed2k_nodes_dat_count", readOnly, "0"),
+        daemon("ed2k_nodes_dat_updated_at", readOnly, "0"),
         // 代理
         daemon("proxy_mode", choice(proxyModes), "none"),
         daemon("proxy_type", choice(proxyTypes), "http"),
@@ -160,6 +191,12 @@ object SettingsCatalog {
         daemon("proxy_port", text, ""),
         daemon("proxy_username", text, ""),
         daemon("proxy_password", text, ""),
+        daemon("proxy_protocol_http", text, ""),
+        daemon("proxy_protocol_ftp", text, ""),
+        daemon("proxy_protocol_hls", text, ""),
+        daemon("proxy_protocol_dash", text, ""),
+        daemon("proxy_protocol_bt", text, ""),
+        daemon("proxy_protocol_ed2k", text, ""),
         daemon("proxy_no_list", text, ""),
         daemon("proxy_rules", text, ""),
         // Webhook / 组件 / 日志
@@ -188,13 +225,17 @@ object SettingsCatalog {
         pref("ui.show_sidebar_devices", bool, "true"),
         pref("ui.show_activity_rss", bool, "true"),
         pref("ui.show_activity_webhooks", bool, "true"),
+        pref("ui.show_activity_assistant", bool, "true"),
         pref("ui.show_activity_theme", bool, "true"),
         // 下载 / 通知
         pref("download.remember_last_save_dir", bool, "false"),
         pref("download.notify_on_complete", bool, "true"),
         pref("download.silent_download", bool, "false"),
+        pref("download.silent_auto_category", bool, "true"),
         pref("download.silent_skip_selection", bool, "false"),
         pref("download.keep_awake", bool, "false"),
+        // 主机诊断（本机，不同步）
+        pref("diagnostics.log_level", choice(listOf("auto", "debug", "info", "warn", "error")), "auto"),
     )
 
     private val index: Map<String, SettingField> = (daemonFields + preferenceFields).associateBy { it.key }
@@ -206,14 +247,14 @@ object SettingsCatalog {
 
     // ───────────────────────────── 云同步目录 ─────────────────────────────
 
-    /** 偏好 / agent 所有、参与云同步的键（`SYNC_SETTING_SPECS` 中 owner ≠ Daemon，不含集合范围键）。 */
-    val syncedPreferenceKeys: Set<String> = setOf(
+    /** 第 1 代偏好键（旧主机也认得）：`SYNC_SETTING_SPECS` 中 owner ≠ Daemon、目录代次 1，30 项，不含集合范围键。 */
+    private val syncedPreferenceKeysGen1: Set<String> = setOf(
         "appearance.theme_mode", "appearance.dark_theme", "appearance.light_theme",
         "appearance.color_scheme", "appearance.custom_color", "appearance.file_icon_pack",
         "general.locale", "general.update_channel", "general.auto_check_update",
         "general.clipboard_watch", "general.floating_ball_enabled", "general.floating_ball_active_only",
         "ui.show_sidebar_status", "ui.show_sidebar_queues", "ui.show_sidebar_category",
-        "ui.show_sidebar_rss", "ui.show_activity_rss", "ui.show_activity_webhooks",
+        "ui.show_sidebar_rss", "ui.show_activity_rss", "ui.show_activity_webhooks", "ui.show_activity_assistant",
         "ui.show_activity_theme", "ui.show_activity_account", "ui.show_titlebar_pause_all", "ui.show_titlebar_resume_all",
         "ui.show_titlebar_settings", "ui.show_titlebar_theme",
         "download.remember_last_save_dir", "download.notify_on_complete", "download.silent_download",
@@ -221,11 +262,21 @@ object SettingsCatalog {
         "custom_categories",
     )
 
+    /** 第 2 代偏好键（9 项）。 */
+    private val syncedPreferenceKeysGen2: Set<String> = setOf(
+        "download.user_agent_presets", "desktop.shortcuts.app", "desktop.shortcuts.global", "desktop.notify_on_fail",
+        "desktop.sound.task_started", "desktop.sound.task_completed", "desktop.sound.task_failed",
+        "desktop.sound.queue_started", "desktop.sound.queue_finished",
+    )
+
+    /** 偏好 / agent 所有、参与云同步的键（`SYNC_SETTING_SPECS` 中 owner ≠ Daemon，不含集合范围键）。 */
+    val syncedPreferenceKeys: Set<String> = syncedPreferenceKeysGen1 + syncedPreferenceKeysGen2
+
     /** 自定义主题集合的范围键：只承载分组 / 本机专属开关，从不承载值（逐主题键 `appearance.custom_themes.<id>`）。 */
     const val customThemesScopeKey = "appearance.custom_themes"
 
-    /** daemon 存储键 → 云同步键（`SYNC_SETTING_SPECS` 中 owner = Daemon，49 项，含 19 个 `bt.guard.*`）。 */
-    val daemonSyncNames: Map<String, String> = mapOf(
+    /** 第 1 代 daemon 存储键 → 云同步键（`SYNC_SETTING_SPECS` 中 owner = Daemon、目录代次 1，52 项，含 20 个 `bt.guard.*`）。旧主机也认得这些键。 */
+    val daemonSyncNamesGen1: Map<String, String> = mapOf(
         "max_concurrent_tasks" to "download.max_concurrent_tasks",
         "default_segments" to "download.default_segments",
         "auto_max_connections" to "download.auto_max_connections",
@@ -242,6 +293,8 @@ object SettingsCatalog {
         "bt_enable_upnp" to "bt.enable_upnp",
         "bt_enable_utp" to "bt.enable_utp",
         "bt_custom_trackers" to "bt.custom_trackers",
+        "bt_piece_order" to "bt.piece_order",
+        "bt_first_last_pieces_first" to "bt.first_last_pieces_first",
         "bt_tracker_sub_enabled" to "bt.tracker_sub_enabled",
         "bt_tracker_sub_urls" to "bt.tracker_sub_urls",
         "bt_seed_ratio_limit" to "bt.seed_ratio_limit",
@@ -269,6 +322,7 @@ object SettingsCatalog {
         "bt_guard_skip_lan" to "bt.guard.skip_lan",
         "bt_guard_ipv6_prefix" to "bt.guard.ipv6_prefix",
         "bt_guard_filter_urls" to "bt.guard.filter_urls",
+        "bt_guard_client_rules" to "bt.guard.client_rules",
         "bt_guard_cloud_enabled" to "bt.guard.cloud_enabled",
         "ed2k_enable_kad" to "ed2k.enable_kad",
         "ed2k_enable_upnp" to "ed2k.enable_upnp",
@@ -277,8 +331,73 @@ object SettingsCatalog {
         "ed2k_server_sub_urls" to "ed2k.server_sub_urls",
     )
 
+    /**
+     * 第 2 代 daemon 存储键 → 云同步键（40 项；旧主机的目录里没有这些键）。
+     * 写入走 `daemon.config.patch`（旧主机把偏好通道里的未知键当本机偏好，不会写 daemon 配置）；新主机的 `sync/observe`
+     * 会把 daemon 配置的直接改动当作同步键的本机变更。
+     */
+    val daemonSyncNamesGen2: Map<String, String> = mapOf(
+        "file_exists_behavior" to "download.file_exists_behavior",
+        "file_missing_action" to "download.file_missing_action",
+        "dedup_same_url" to "download.dedup_same_url",
+        "hash_after_download" to "download.hash_after_download",
+        "hash_algorithm" to "download.hash_algorithm",
+        "completed_record_retention_days" to "download.completed_record_retention_days",
+        "upload_limit_bytes" to "download.upload_limit_bytes",
+        "component_mirror_base" to "general.component_mirror_base",
+        "bt_enable_lsd" to "bt.enable_lsd",
+        "bt_enable_webseed" to "bt.enable_webseed",
+        "bt_announce_all_tiers" to "bt.announce_all_tiers",
+        "bt_announce_all_trackers" to "bt.announce_all_trackers",
+        "bt_selection_auto_default" to "bt.selection_auto_default",
+        "bt_seed_enabled" to "bt.seed_enabled",
+        "bt_auto_reseed" to "bt.auto_reseed",
+        "bt_mse_mode" to "bt.mse_mode",
+        "bt_utp_congestion" to "bt.utp_congestion",
+        "bt_seed_time_limit_unit" to "bt.seed_time_limit_unit",
+        "bt_seed_inactive_time_limit_unit" to "bt.seed_inactive_time_limit_unit",
+        "bt_upload_slots" to "bt.upload_slots",
+        "bt_max_connections" to "bt.max_connections",
+        "bt_max_connections_per_torrent" to "bt.max_connections_per_torrent",
+        "bt_proxy_enabled" to "bt.proxy_enabled",
+        "bt_proxy_peers" to "bt.proxy_peers",
+        "bt_proxy_source" to "bt.proxy_source",
+        "bt_i2p_enabled" to "bt.i2p_enabled",
+        "bt_i2p_mixed" to "bt.i2p_mixed",
+        "proxy_mode" to "proxy.mode",
+        "proxy_type" to "proxy.type",
+        "proxy_host" to "proxy.host",
+        "proxy_port" to "proxy.port",
+        "proxy_username" to "proxy.username",
+        "proxy_no_list" to "proxy.no_list",
+        "proxy_protocol_http" to "proxy.protocol_http",
+        "proxy_protocol_ftp" to "proxy.protocol_ftp",
+        "proxy_protocol_hls" to "proxy.protocol_hls",
+        "proxy_protocol_dash" to "proxy.protocol_dash",
+        "proxy_protocol_bt" to "proxy.protocol_bt",
+        "proxy_protocol_ed2k" to "proxy.protocol_ed2k",
+        "proxy_rules" to "proxy.rules",
+    )
+
+    /** 全部 daemon 存储键 → 云同步键（[daemonSyncNamesGen1] + [daemonSyncNamesGen2]，共 92 项）。 */
+    val daemonSyncNames: Map<String, String> = daemonSyncNamesGen1 + daemonSyncNamesGen2
+
     /** 同步键名 → daemon 存储键（反查）。 */
     val syncNameToDaemonKey: Map<String, String> = daemonSyncNames.entries.associate { (k, v) -> v to k }
+
+    /** UI 键（daemon 存储键或偏好键）→ 同步目录键；不在同步目录里为 null（该行不显示云标）。 */
+    fun syncKey(key: String): String? = when {
+        key in daemonSyncNames -> daemonSyncNames[key]
+        key in syncedPreferenceKeys || isCustomThemeKey(key) -> key
+        else -> null
+    }
+
+    /** 同步键是否属于目录第 2 代（旧主机不认：不发 `setLocalOnly`，行上不显示云标）。 */
+    fun isGeneration2(syncKey: String): Boolean =
+        syncKey in generation2SyncKeys
+
+    private val generation2SyncKeys: Set<String> =
+        daemonSyncNamesGen2.values.toSet() + syncedPreferenceKeysGen2
 
     /** 该键（daemon 存储键或偏好键）是否参与云同步（行标题后显示 ☁︎）。 */
     fun isSynced(key: String): Boolean =
@@ -383,7 +502,7 @@ object SettingsCatalog {
 
 /** 一批 UI 键值编辑落到哪条 RPC（`agent.preferences.patch` 同步 / 本机，`daemon.config.patch`）。 */
 class SettingsWritePlan {
-    /** `daemon.config.patch.values`：不在同步目录的 daemon 键（已规范化 wire）。 */
+    /** `daemon.config.patch.values`：第 1 代同步目录之外的 daemon 键（含第 2 代同步键，已规范化 wire）。 */
     val daemon = LinkedHashMap<String, String>()
 
     /** `agent.preferences.patch {values}`（默认 sync）：同步键名 → JSON。含改走偏好通道的 daemon 键。 */
@@ -423,7 +542,7 @@ class SettingsWritePlan {
                     ?: return Result.Rejected(SettingsValidationError(key, "unknown config key: $key"))
                 when (field.store) {
                     SettingField.Store.Daemon -> {
-                        val syncName = SettingsCatalog.daemonSyncNames[key]
+                        val syncName = SettingsCatalog.daemonSyncNamesGen1[key]
                         if (syncName != null) {
                             plan.syncedPreferences[syncName] = SettingsCatalog.jsonForWire(wire, field)
                             plan.syncedDaemonKeys[syncName] = key

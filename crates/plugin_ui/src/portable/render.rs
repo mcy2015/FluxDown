@@ -59,6 +59,8 @@ pub(super) struct RenderEnv<'a> {
     pub session: &'a str,
     pub revision: u64,
     pub pending: &'a HashMap<String, PendingInput>,
+    pub images: &'a HashMap<String, Arc<Image>>,
+    pub fill_available: bool,
 }
 
 /// 当前主题里渲染要用的值（一次渲染取一次）。
@@ -275,8 +277,10 @@ fn render_node(
                 .w_full()
                 .min_w_0()
                 .overflow_y_scroll()
-                .when_some(num_prop(node, "maxHeight"), |this, height| {
-                    this.max_h(px(height as f32))
+                .map(|this| match num_prop(node, "maxHeight") {
+                    Some(height) => this.max_h(px(height as f32)),
+                    None if env.fill_available => this.flex_1().min_h_0(),
+                    None => this,
                 })
                 .child(div().flex().flex_col().gap(look.gap_sm).children(children))
                 .into_any_element()
@@ -469,7 +473,9 @@ fn stack(
         })
         .when(bool_prop(node, "wrap"), |this| this.flex_wrap())
         .when(bool_prop(node, "grow"), |this| {
-            this.flex_grow(1.0).flex_basis(px(0.0))
+            this.flex_grow(1.0)
+                .flex_basis(px(0.0))
+                .when(env.fill_available, |this| this.min_h_0())
         })
         .children(children)
         .into_any_element()
@@ -624,11 +630,23 @@ fn image_node(
             slot.image = image;
         });
     }
+    let mut image = slot.read(cx).image.clone();
+    if let Some(id) = src
+        .strip_prefix("flux-image:")
+        .filter(|id| canonical_uuid(id))
+    {
+        image = env.images.get(id).cloned();
+    }
     let alt = str_prop(node, "alt").to_owned();
-    match slot.read(cx).image.clone() {
-        Some(image) => img(image)
-            .when_some(num_prop(node, "width"), |this, w| this.w(px(w as f32)))
-            .when_some(num_prop(node, "height"), |this, h| this.h(px(h as f32)))
+    match image {
+        Some(image) => div()
+            .max_w_full()
+            .child(
+                img(image)
+                    .max_w_full()
+                    .when_some(num_prop(node, "width"), |this, w| this.w(px(w as f32)))
+                    .when_some(num_prop(node, "height"), |this, h| this.h(px(h as f32))),
+            )
             .into_any_element(),
         None => div()
             .text_size(look.text_xs)
@@ -636,6 +654,17 @@ fn image_node(
             .child(alt)
             .into_any_element(),
     }
+}
+
+pub(super) fn canonical_uuid(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.len() == 36
+        && [8, 13, 18, 23].iter().all(|&index| bytes[index] == b'-')
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            [8, 13, 18, 23].contains(&index)
+                || byte.is_ascii_digit()
+                || matches!(*byte, b'a'..=b'f')
+        })
 }
 
 fn decode_image(src: &str) -> Option<Arc<Image>> {
@@ -1485,18 +1514,24 @@ fn trim_decimal(value: f64, digits: usize) -> String {
 
 /// 1024 进制的字节数（`0 B`、`1.5 KB`、`2 GB`）。
 pub fn format_bytes(bytes: f64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     if !bytes.is_finite() || bytes < 0.0 {
         return String::new();
     }
     let mut value = bytes;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
+    let mut label = "B";
+    for next in fluxdown_ui_components::size_units::labels()
+        .iter()
+        .skip(1)
+        .take(4)
+    {
+        if value < 1024.0 {
+            break;
+        }
         value /= 1024.0;
-        unit += 1;
+        label = next;
     }
-    let digits = if unit == 0 { 0 } else { 1 };
-    format!("{} {}", trim_decimal(value, digits), UNITS[unit])
+    let digits = usize::from(label != "B");
+    format!("{} {label}", trim_decimal(value, digits))
 }
 
 pub fn format_speed(bytes_per_second: f64) -> String {
@@ -1590,5 +1625,12 @@ mod format_tests {
         assert!(decode_image("data:image/png;base64,aGk=").is_some());
         assert!(decode_image("data:image/svg+xml;base64,aGk=").is_none());
         assert!(decode_image("https://x/y.png").is_none());
+    }
+
+    #[test]
+    fn plugin_image_ids_require_canonical_lowercase_uuid() {
+        assert!(canonical_uuid("123e4567-e89b-42d3-a456-426614174000"));
+        assert!(!canonical_uuid("123E4567-e89b-42d3-a456-426614174000"));
+        assert!(!canonical_uuid("https://example.test/image.png"));
     }
 }

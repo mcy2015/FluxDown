@@ -22,8 +22,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,9 +40,12 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
@@ -68,6 +73,8 @@ sealed interface FluxMenuItem {
      * @param destructive 危险动作（coral 文字 / 图标）
      * @param keepOpen 点击后不关闭菜单
      * @param indent 缩进 38dp（子项）
+     * @param showTrailingCheck 为 false 时不画行尾勾。勾选态仍由 [checked] 暴露：默认 `Role.Checkbox` + `toggleableState`（行首图标已是方框）；[radio] 为 true 时改为 `Role.RadioButton` + `selected`（行首图标已是圆，两态都画）。
+     * @param radio 单选行。不画行尾勾；选中态走 `selected`，未选中也显式为 false。
      */
     @Immutable
     data class Action(
@@ -82,6 +89,9 @@ sealed interface FluxMenuItem {
         val keepOpen: Boolean = false,
         val indent: Boolean = false,
         val hintIsPath: Boolean = false,
+        val showTrailingCheck: Boolean = true,
+        val radio: Boolean = false,
+        val visible: Boolean = true,
     ) : FluxMenuItem
 
     @Immutable
@@ -97,10 +107,13 @@ enum class FluxMenuAlign { Start, End }
 internal class MenuEntry(
     val id: Long,
     val anchor: Rect,
-    val items: List<FluxMenuItem>,
+    private val initialItems: List<FluxMenuItem>,
     val header: String?,
     val align: FluxMenuAlign?,
-)
+    private val liveItems: State<List<FluxMenuItem>>? = null,
+) {
+    val items: List<FluxMenuItem> get() = liveItems?.value ?: initialItems
+}
 
 /**
  * z80。烟晶菜单（Real / Thick / menuBg）：自锚点最近角缩放 .82→1 + 模糊 6→0（fluid）；
@@ -113,6 +126,8 @@ internal fun MenuLayer(state: FluxOverlayState) {
     val prog = rememberOverlayProgress()
     val last = remember { Last<MenuEntry>() }
     if (entry != null) last.value = entry
+    val lastItems = remember { Last<List<FluxMenuItem>>() }
+    if (entry != null) lastItems.value = entry.items
 
     LaunchedEffect(entry) {
         if (entry != null) prog.enter(motion.of(motion.fluid), restartAt = 0f) else prog.exit(motion.of(motion.snap))
@@ -121,6 +136,7 @@ internal fun MenuLayer(state: FluxOverlayState) {
 
     val shown = last.value
     if (shown == null || !prog.present) return
+    val items = lastItems.value ?: return
 
     val colors = FluxTheme.colors
     val status = WindowInsets.statusBars
@@ -192,17 +208,20 @@ internal fun MenuLayer(state: FluxOverlayState) {
                 .padding(6.dp),
         ) {
             shown.header?.let { MenuHeader(it) }
-            shown.items.forEach { item ->
-                when (item) {
-                    is FluxMenuItem.Header -> MenuHeader(item.label)
-                    FluxMenuItem.Divider -> Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 6.dp)
-                            .height(0.5.dp)
-                            .background(colors.hairline),
-                    )
-                    is FluxMenuItem.Action -> MenuRow(item, state)
+            // Live item updates keep their slots; a replacement menu resets all gestures.
+            key(shown.id) {
+                items.forEach { item ->
+                    when (item) {
+                        is FluxMenuItem.Header -> MenuHeader(item.label)
+                        FluxMenuItem.Divider -> Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                                .height(0.5.dp)
+                                .background(colors.hairline),
+                        )
+                        is FluxMenuItem.Action -> MenuRow(item, state)
+                    }
                 }
             }
 
@@ -235,19 +254,30 @@ private fun MenuRow(item: FluxMenuItem.Action, state: FluxOverlayState) {
         Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
-            .alpha(if (item.enabled) 1f else 0.38f)
+            .alpha(if (!item.visible) 0f else if (item.enabled) 1f else 0.38f)
+            .then(if (item.visible) Modifier else Modifier.clearAndSetSemantics { })
             .fluxPressable(
                 onClick = {
                     haptics.tick()
                     if (!item.keepOpen) state.dismissMenu()
                     item.onClick()
                 },
-                enabled = item.enabled,
-                role = Role.Button,
+                enabled = item.visible && item.enabled,
+                role = when {
+                    item.radio -> Role.RadioButton
+                    item.showTrailingCheck -> Role.Button
+                    else -> Role.Checkbox
+                },
                 interactionSource = source,
             )
             .background(if (pressed) colors.glass3 else Color.Transparent, FluxTheme.shapes.control)
-            .semantics { selected = item.checked }
+            .semantics {
+                if (item.radio || item.showTrailingCheck) {
+                    selected = item.checked
+                } else {
+                    toggleableState = ToggleableState(item.checked)
+                }
+            }
             .padding(start = if (item.indent) 38.dp else 12.dp, end = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -264,6 +294,6 @@ private fun MenuRow(item: FluxMenuItem.Action, state: FluxOverlayState) {
             }
         }
         item.trailing?.let { FluxText(it, style = type.weight(type.monoS, 500, mono = true), color = colors.inkFaint, maxLines = 1) }
-        if (item.checked) FluxIcon(FluxIcons.Check, null, size = 18.dp, tint = colors.accentHi)
+        if (item.checked && item.showTrailingCheck && !item.radio) FluxIcon(FluxIcons.Check, null, size = 18.dp, tint = colors.accentHi)
     }
 }

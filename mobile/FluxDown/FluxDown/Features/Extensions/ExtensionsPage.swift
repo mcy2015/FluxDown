@@ -70,6 +70,7 @@ private struct ExtensionsContent: View {
             }
         }
         .environment(model)
+        .syncScopeFeed()
         .fluxAnimation(.smooth, value: tab)
         .pluginAutoDisabledToasts()
         .task(id: readOnly) { await model.ensureMarketLoaded() }
@@ -80,7 +81,7 @@ private struct ExtensionsContent: View {
                 guard let url = urls.first else { return }
                 Task { await model.installFile(url) }
             case let .failure(error):
-                container.toasts.show(text: L("pluginOpInstallFailed", ["message": error.localizedDescription]), tone: .error)
+                model.reportPackageImportFailure(error)
             }
         }
         .sheet(item: $model.sheet) { sheet in
@@ -91,14 +92,32 @@ private struct ExtensionsContent: View {
             PermissionConfirmSheet(request: request)
                 .environment(model)
         }
+        .sheet(isPresented: Binding(
+            get: { model.conflictNotice != nil && model.permissionRequest == nil },
+            set: { _ in }
+        )) {
+            ResolverUrlConflictNotice(model: model)
+        }
         .alert(L("pluginDepsMissingTitle"), isPresented: Binding(
-            get: { model.missingComponents != nil },
+            get: { model.missingComponents != nil && model.conflictNotice == nil },
             set: { if !$0 { model.missingComponents = nil } }
         )) {
             Button(L("pluginDepsLater"), role: .cancel) {}
             Button(L("pluginDepsGoToComponents")) { model.goToComponents() }
         } message: {
             Text(missingMessage)
+        }
+        .alert(L("pluginLoadErrorTitle"), isPresented: Binding(
+            get: { model.operationFailure != nil },
+            set: { if !$0 { model.operationFailure = nil } }
+        ), presenting: model.operationFailure) { message in
+            Button(L("pluginLoadErrorCopy")) {
+                ExtensionsClipboard.copy(message)
+                container.toasts.show(text: L("pluginLoadErrorCopied"), tone: .success)
+            }
+            Button(L("close"), role: .cancel) {}
+        } message: { message in
+            Text(verbatim: message)
         }
     }
 
@@ -117,7 +136,28 @@ private struct ExtensionsContent: View {
     // MARK: 插件
 
     @ViewBuilder
-    private func pluginSections(_ list: [PluginDto], readOnly: Bool) -> some View {
+    private func pluginSections(_ installed: [PluginDto], readOnly: Bool) -> some View {
+        // 云同步：同步来的插件等待本机授权时置顶,并在列表上方给出提示。
+        let sync = container.syncScope
+        let active = container.syncActivity().active
+        let pinned = active
+            ? SyncScopeRules.pinConsentPending(installed, pending: sync.pending)
+            : (plugins: installed, pinned: 0)
+        let list = pinned.plugins
+        let waiting = Set(list.prefix(pinned.pinned).map(\.identity))
+        let consentCount = active ? sync.consentPending.count : 0
+        if consentCount > 0 {
+            Section {
+                Banner(
+                    text: L("syncConsentPendingHint", ["count": consentCount]),
+                    tone: .warning,
+                    systemImage: FluxSymbol.warning
+                )
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets())
+            }
+        }
+        ResolverUrlConflictSection(plugins: list)
         Section {
             if list.isEmpty {
                 Label(L("pluginsEmpty"), systemImage: "puzzlepiece.extension")
@@ -130,7 +170,8 @@ private struct ExtensionsContent: View {
                     PluginRow(
                         plugin: plugin,
                         update: model.update(for: plugin),
-                        yanked: PluginMarket.installedVersionYanked(model.marketEntries, plugin: plugin)
+                        yanked: PluginMarket.installedVersionYanked(model.marketEntries, plugin: plugin),
+                        consentWaiting: waiting.contains(plugin.identity)
                     )
                 }
                 // 卸载只弹确认框：不用 `role: .destructive`（会让 List 先行移除该行而数据未变，导致行数不一致崩溃）。
@@ -191,6 +232,7 @@ private struct ExtensionsContent: View {
 
         Section {
             Button {
+                model.operationFailure = nil
                 importing = true
             } label: {
                 HStack {
@@ -247,9 +289,9 @@ private struct ExtensionsContent: View {
             Button(L("pluginReloadTooltip"), systemImage: FluxSymbol.retry) { Task { await model.reload(plugin) } }
                 .disabled(readOnly)
         }
-        if plugin.loadFailed, !plugin.loadError.isEmpty {
+        if plugin.loadFailed {
             Button(L("pluginLoadErrorCopy"), systemImage: FluxSymbol.copy) {
-                ExtensionsClipboard.copy(plugin.loadError)
+                ExtensionsClipboard.copy(ExtensionErrorText.pluginLoadFailure(plugin))
                 container.toasts.show(text: L("pluginLoadErrorCopied"), tone: .success)
             }
         }
@@ -325,6 +367,8 @@ struct PluginRow: View {
     let plugin: PluginDto
     let update: MarketEntry?
     let yanked: String?
+    /// 云同步来的插件在本机等待授权（置顶显示）。
+    var consentWaiting = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -349,8 +393,11 @@ struct PluginRow: View {
                         .lineLimit(2)
                 }
                 badges
-                if plugin.loadFailed, !plugin.loadError.isEmpty {
-                    Text(plugin.loadError)
+                if consentWaiting {
+                    StatusBadge(text: L("syncPendingConsent"), tone: .warning, systemImage: FluxSymbol.warning)
+                }
+                if plugin.loadFailed {
+                    Text(ExtensionErrorText.pluginLoadFailure(plugin))
                         .font(.footnote)
                         .foregroundStyle(Color.fdStatusFailedText)
                         .lineLimit(2)
@@ -483,6 +530,80 @@ struct PermissionRow: View {
                 .foregroundStyle(keys == nil ? Color.fdStatusWarningText : .secondary)
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+private struct ResolverUrlConflictNotice: View {
+    let model: ExtensionsModel
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let notice = model.conflictNotice {
+                    ResolverUrlConflictSection(plugins: notice.plugins, identities: [notice.identity], showTitle: false)
+                }
+            }
+            .navigationTitle(L("pluginResolverUrlConflictsTitle"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L("close")) { model.dismissConflictNotice() }
+                }
+            }
+        }
+        .interactiveDismissDisabled()
+    }
+}
+
+struct ResolverUrlConflictSection: View {
+    let plugins: [PluginDto]
+    var identities: Set<String>? = nil
+    var showTitle = true
+
+    private func matches(_ identity: String, _ otherIdentity: String) -> Bool {
+        guard let identities else { return true }
+        return identities.contains(identity) || identities.contains(otherIdentity)
+    }
+
+    var body: some View {
+        let enabled = Set(plugins.filter(\.enabled).map(\.identity))
+        let owners = plugins.filter { plugin in
+            plugin.resolverUrlConflicts.contains { matches(plugin.identity, $0.otherIdentity) }
+        }
+        if !owners.isEmpty {
+            Section {
+                if owners.contains(where: { plugin in
+                    plugin.resolverUrlConflicts.contains {
+                        plugin.enabled && enabled.contains($0.otherIdentity)
+                            && plugin.identity != $0.otherIdentity && matches(plugin.identity, $0.otherIdentity)
+                    }
+                }) {
+                    Text(L("pluginResolverUrlConflictsHint"))
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(owners) { plugin in
+                    ForEach(plugin.resolverUrlConflicts.filter {
+                        matches(plugin.identity, $0.otherIdentity)
+                    }, id: \.self) { conflict in
+                        VStack(alignment: .leading) {
+                            if plugin.identity == conflict.otherIdentity {
+                                Text(L("pluginResolverUrlDuplicateHint"))
+                                    .foregroundStyle(.secondary)
+                            } else if !plugin.enabled || !enabled.contains(conflict.otherIdentity) {
+                                Text(L("pluginResolverUrlPendingHint"))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(verbatim: "\(plugin.identity): \(conflict.pattern)")
+                            Text(verbatim: "\(conflict.otherIdentity): \(conflict.otherPattern)")
+                        }
+                    }
+                }
+            } header: {
+                if showTitle {
+                    Label(L("pluginResolverUrlConflictsTitle"), systemImage: "exclamationmark.triangle")
+                }
+            }
+        }
     }
 }
 #endif

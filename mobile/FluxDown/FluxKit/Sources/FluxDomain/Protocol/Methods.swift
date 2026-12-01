@@ -34,7 +34,30 @@ public enum HostMethod {
     public static let daemonTaskResumeAll = "daemon.task.resumeAll"
     public static let daemonTaskRescan = "daemon.task.rescan"
     public static let daemonTaskSetSeedLimits = "daemon.task.setSeedLimits"
+    /// 修改 BT 任务选片方式（`SetTaskPiecePickingParams`，缺省字段不变）；不存在或非 BT 返回 `notFound`。
+    public static let daemonTaskSetPiecePicking = "daemon.task.setPiecePicking"
+    /// BT 任务文件表（`{taskId}` → `BtFiles`，不含 padding 文件）；供详情「文件」页轮询。非 BT 任务返回 `notFound`。
+    public static let daemonTaskBtFiles = "daemon.task.btFiles"
+    /// 修改 BT 文件优先级（`SetBtFilePrioritiesParams`，部分更新：0 不下载 / 1 普通 / 6 高 / 7 最高）。
+    /// 已完成任务 → `taskStateConflict`；会导致没有文件要下载 → `invalidArgument`。
+    public static let daemonTaskSetFilePriorities = "daemon.task.setFilePriorities"
+    /// 重命名 BT 任务内单个文件（`{taskId, index, path}`；移动端不提供，仅保持方法表一一对应）。
+    public static let daemonTaskRenameBtFile = "daemon.task.renameBtFile"
+    /// 强制重新校验未完成的 BT 任务（`{taskId}`）；已完成任务 → `taskStateConflict`（改用 `daemonTaskVerify`）。
+    public static let daemonTaskRecheck = "daemon.task.recheck"
+    /// 移动 BT 任务数据到新的保存目录（`{taskId, saveDir}`，慢方法；移动端不提供，仅保持方法表一一对应）。
+    public static let daemonTaskMoveStorage = "daemon.task.moveStorage"
+    /// 任务级 BT 限速（`SetBtLimitsParams`，字节/秒，0 = 不限，缺省字段不变）。
+    public static let daemonTaskSetBtLimits = "daemon.task.setBtLimits"
+    /// 超级做种开关（`{taskId, enabled}`）：完成（做种）后才实际生效，可提前设置。
+    public static let daemonTaskSetSuperSeeding = "daemon.task.setSuperSeeding"
+    /// 添加 BT HTTP 源（移动端无入口，仅保持方法表一一对应）。
+    public static let daemonTaskAddWebSeed = "daemon.task.addWebSeed"
+    /// 立即向 tracker 重新汇报（`{taskId}`；移动端没有 Tracker 页，仅保持方法表一一对应）。
+    public static let daemonTaskReannounce = "daemon.task.reannounce"
     public static let daemonTaskVerify = "daemon.task.verify"
+    /// 已完成任务落盘文件的哈希（`{taskId, algorithm}` → `{fileHash}`），结果同时记入任务 `fileHash`。
+    public static let daemonTaskHash = "daemon.task.hash"
     /// 批量暂停 / 恢复（`{taskIds}`）：整批只推一次任务快照；未知 id 忽略，空列表为空操作。
     public static let daemonTaskPauseMany = "daemon.task.pauseMany"
     public static let daemonTaskResumeMany = "daemon.task.resumeMany"
@@ -76,8 +99,12 @@ public enum HostMethod {
     public static let daemonSiteAuthMatch = "daemon.siteAuth.match"
     public static let daemonRuntimeStats = "daemon.runtime.stats"
     public static let daemonFsList = "daemon.fs.list"
+    public static let daemonFsDefaultFileExists = "daemon.fs.defaultFileExists"
+    public static let daemonNetInterfaces = "daemon.net.interfaces"
+    public static let daemonNetMeasureRoutes = "daemon.net.measureRoutes"
     public static let daemonRssListSources = "daemon.rss.listSources"
     public static let daemonRssGetItems = "daemon.rss.getItems"
+    public static let daemonRssGetImage = "daemon.rss.getImage"
     public static let daemonRssCreateSource = "daemon.rss.createSource"
     public static let daemonRssUpdateSource = "daemon.rss.updateSource"
     public static let daemonRssDeleteSource = "daemon.rss.deleteSource"
@@ -133,6 +160,14 @@ public enum HostMethod {
     public static let daemonEgressPlan = "daemon.egress.plan"
     public static let daemonBtTrackerSubscriptionRefresh = "daemon.bt.trackerSubscription.refresh"
     public static let daemonEd2kServerSubscriptionRefresh = "daemon.ed2k.serverSubscription.refresh"
+    /// 立即刷新 Kad 节点（nodes.dat）订阅（无参 → `Ed2kNodesSubRefreshResponse`，慢方法）。
+    public static let daemonEd2kNodesSubscriptionRefresh = "daemon.ed2k.nodesSubscription.refresh"
+    /// HighID / LowID 检测（无参 → `Ed2kNetworkDto`，慢方法，可达 ~30 s）。
+    public static let daemonEd2kIdCheck = "daemon.ed2k.idCheck"
+    /// eD2K 任务实况（`{taskId}` → `Ed2kStatusDto`；移动端不消费，仅保持方法表一一对应）。
+    public static let daemonTaskEd2kStatus = "daemon.task.ed2kStatus"
+    /// BT 监听端口与端口映射实况（无参 → `BtPortStatus`），设置「连接」页签可见时每 5 秒轮询。
+    public static let daemonBtPortStatus = "daemon.bt.portStatus"
     /// BT 防吸血状态总览（`BtGuardState`）。
     public static let daemonBtGuardState = "daemon.bt.guard.state"
     /// 过滤条目分页（`BtGuardEntriesListParams` → `BtGuardEntriesPage`）。
@@ -147,6 +182,8 @@ public enum HostMethod {
     public static let daemonBtGuardExport = "daemon.bt.guard.export"
     /// 立即刷新过滤文件订阅（无参 → `BtGuardFilterSourcesRefresh`）。慢方法。
     public static let daemonBtGuardFilterSourcesRefresh = "daemon.bt.guard.filterSources.refresh"
+    /// 请求立即检查云名单更新（无参）；结果经 `btGuardChanged` 通知。
+    public static let daemonBtGuardCloudRefresh = "daemon.bt.guard.cloud.refresh"
     /// 仅 agent 调用：已验签的云名单整层替换。移动端不得调用（`native/mobile` 通用通道会拒绝）。
     public static let daemonBtGuardCloudApply = "daemon.bt.guard.cloud.apply"
     /// 仅 agent 调用：弹出待上报证据。移动端不得调用（`native/mobile` 通用通道会拒绝）。
@@ -199,8 +236,28 @@ public enum HostMethod {
     public static let agentSyncEnable = "agent.sync.enable"
     public static let agentSyncDisable = "agent.sync.disable"
     public static let agentSyncNow = "agent.sync.now"
-    /// `SyncLocalOnlyParams` → `SyncStatusDto`：把同步目录键设为本设备专属 / 恢复同步。
+    /// `SyncLocalOnlyParams` → `SyncStatusDto`：把同步目录键设为本设备专属 / 恢复同步（记为逐键显式选择）。
     public static let agentSyncSetLocalOnly = "agent.sync.setLocalOnly"
+    /// 无参 → `SyncStatusDto`：确认同步目录新代次（「同步新增内容」），第 2 代新项随后按默认范围同步。
+    public static let agentSyncAckGeneration = "agent.sync.ackGeneration"
+    /// 无参 → `SyncScopeDto`：同步范围树（组 → 项 → 成员），不含任何设置值。旧主机无此方法（`unsupported`），回退分组开关。
+    public static let agentSyncScope = "agent.sync.scope"
+    /// `SyncCollectionPolicyParams` → `SyncStatusDto`：集合的入站 / 删除策略。
+    public static let agentSyncSetCollectionPolicy = "agent.sync.setCollectionPolicy"
+    /// 无参 → `[SyncPendingDto]`：待处理项（待补填凭据、等待授权、需要插件、新增内容、批量删除待确认）。
+    public static let agentSyncPending = "agent.sync.pending"
+    /// `SyncAcceptPendingParams` → `SyncStatusDto`：处理一条待处理项（补填值 / 确认删除 / 保留）。
+    public static let agentSyncAcceptPending = "agent.sync.acceptPending"
+    /// `SyncPendingIdParams` → `SyncStatusDto`：忽略一条待处理项（成员改为本机专属）。
+    public static let agentSyncDismissPending = "agent.sync.dismissPending"
+    /// `SyncBulkParams` → `SyncBulkPlanDto`：以本机覆盖云端；`dryRun` 只返回清单。
+    public static let agentSyncOverwriteCloud = "agent.sync.overwriteCloud"
+    /// `SyncBulkParams` → `SyncBulkPlanDto`：以云端恢复本机；`dryRun` 只返回清单。
+    public static let agentSyncRestoreFromCloud = "agent.sync.restoreFromCloud"
+    /// 无参 → `[SyncHistoryEntryDto]`：最近应用到本机的云端变更（最多 100 条，不含值）。
+    public static let agentSyncHistory = "agent.sync.history"
+    /// `SyncHistoryRevertParams` → `SyncStatusDto`：撤销一条变更记录（恢复变更前的本机值并推送）。
+    public static let agentSyncRevert = "agent.sync.revert"
     /// FluxCloud 服务地址读取；正式构建 `editable=false`，地址恒为构建期固定值。
     public static let agentCloudEndpointGet = "agent.cloud.endpointGet"
     /// 仅调试构建可用：覆盖/恢复 FluxCloud 服务地址，立即生效。
@@ -208,6 +265,9 @@ public enum HostMethod {
     public static let agentRemoteList = "agent.remote.list"
     public static let agentRemoteDispatch = "agent.remote.dispatch"
     public static let agentRemoteCommand = "agent.remote.command"
+    /// `RemoteCommandManyParams` → `RemoteCommandManyResult`：对同一动作批量下发（≤ `RemoteCommandManyParams.maxIds` 个任务 / 次）。
+    /// 主机需声明能力 `agent.remoteBatch`。
+    public static let agentRemoteCommandMany = "agent.remote.commandMany"
     /// 局域网直连（L1）：展示本机配对码并开始广播 → `LinkPairingCodeDto`。
     public static let agentLinkPairingCode = "agent.link.pairingCode"
     /// 停止展示配对码 / 停止配对广播。
@@ -259,6 +319,12 @@ public enum HostMethod {
     public static let agentPlatformAppIconImage = "agent.platform.appIconImage"
     /// 为桌面界面进程现有窗口补设应用图标；仅桌面，移动端不使用。
     public static let agentPlatformSyncWindowIcons = "agent.platform.syncWindowIcons"
+    /// 确认 Windows 托盘下载提示；移动端不使用。
+    public static let agentPlatformAckTrayDownloads = "agent.platform.ackTrayDownloads"
+    /// 本机浏览器扩展安装状态；仅桌面，移动端不使用。
+    public static let agentPlatformBrowserExtensionStatus = "agent.platform.browserExtensionStatus"
+    /// 为本机浏览器安装 FluxDown 扩展；仅桌面，移动端不使用。
+    public static let agentPlatformInstallBrowserExtension = "agent.platform.installBrowserExtension"
     /// 由 agent 在本机播放一次提示音偏好值；仅桌面，移动端不使用。
     public static let agentSoundPreview = "agent.sound.preview"
     public static let agentCaptureSubmit = "agent.capture.submit"
@@ -280,7 +346,7 @@ public enum HostMethod {
     public static let agentUpdateDownload = "agent.update.download"
     public static let agentUpdateInstall = "agent.update.install"
     public static let agentUpdateCancel = "agent.update.cancel"
-    /// 完成后关机：`{delaySecs}`；无活跃任务时拒绝（`InvalidArgument`）。
+    /// 定时关机 / 睡眠：`{delaySecs, action}` → `{armed}`；没有任务时立即倒计时，`delaySecs = 0` 仅有任务时受理。
     public static let agentPowerArm = "agent.power.arm"
     public static let agentPowerDisarm = "agent.power.disarm"
     public static let agentCloudNotifyGet = "agent.cloudNotify.get"
@@ -296,6 +362,21 @@ public enum HostMethod {
     public static let agentCloudNotifyDeliveries = "agent.cloudNotify.deliveries"
     public static let agentCloudNotifySendEmailCode = "agent.cloudNotify.sendEmailCode"
     public static let agentCloudNotifyVerifyEmail = "agent.cloudNotify.verifyEmail"
+    public static let agentAssistantGet = "agent.assistant.get"
+    public static let agentAssistantRefresh = "agent.assistant.refresh"
+    public static let agentAssistantSessions = "agent.assistant.sessions"
+    public static let agentAssistantSession = "agent.assistant.session"
+    public static let agentAssistantDeleteSession = "agent.assistant.deleteSession"
+    public static let agentAssistantClearSessions = "agent.assistant.clearSessions"
+    public static let agentAssistantAsk = "agent.assistant.ask"
+    public static let agentAssistantCancel = "agent.assistant.cancel"
+    public static let agentAssistantConfirm = "agent.assistant.confirm"
+    public static let agentAssistantRate = "agent.assistant.rate"
+    public static let agentAssistantConfirmIssue = "agent.assistant.confirmIssue"
+    public static let agentAssistantDiscardIssue = "agent.assistant.discardIssue"
+    public static let agentAssistantRenameSession = "agent.assistant.renameSession"
+    public static let agentAssistantExportSession = "agent.assistant.exportSession"
+    public static let agentAssistantAttachment = "agent.assistant.attachment"
     public static let serviceEvent = "service.event"
 }
 
@@ -315,6 +396,8 @@ public enum HostCapability {
     public static let agentAuth = "agent.auth"
     public static let agentSync = "agent.sync"
     public static let agentRemoteTasks = "agent.remoteTasks"
+    /// 支持 `agent.remote.commandMany` 与错误原因 `remoteTaskGone`（云端已无该远程任务，agent 已移除对应行）。
+    public static let agentRemoteBatch = "agent.remoteBatch"
     public static let agentBilling = "agent.billing"
     public static let agentReferrals = "agent.referrals"
     public static let agentDeviceLink = "agent.deviceLink"

@@ -71,8 +71,12 @@ struct DownloadPage: View {
                 Section(L(SettingsDownloadSection.retry.titleKey)) { retryRows(ctx) }
                     .disabled(readOnly)
             }
-            if !SettingsDownloadRow.visible(in: .advanced, ctx).isEmpty {
+            if SettingsDownloadRow.userAgent.isVisible(in: ctx) {
                 Section(L(SettingsDownloadSection.advanced.titleKey)) { advancedRows(ctx) }
+                    .disabled(readOnly)
+            }
+            if SettingsDownloadRow.siteRequestHeaders.isVisible(in: ctx) {
+                SiteRequestHeadersSection(raw: ctx.form.value(SettingsDownloadRow.siteRequestHeaders.configKey))
                     .disabled(readOnly)
             }
             CategoriesSection(editing: $categoryTarget, readOnly: readOnly)
@@ -125,6 +129,10 @@ struct DownloadPage: View {
     @ViewBuilder
     private func behaviorRows(_ ctx: SettingsDownloadContext) -> some View {
         if SettingsDownloadRow.silentDownload.isVisible(in: ctx) { ConfigToggleRow(row: .silentDownload) }
+        if SettingsDownloadRow.silentAutoCategory.isVisible(in: ctx) {
+            ConfigToggleRow(row: .silentAutoCategory)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+        }
         if SettingsDownloadRow.silentSkipSelection.isVisible(in: ctx) {
             ConfigToggleRow(row: .silentSkipSelection)
                 .transition(.opacity.combined(with: .move(edge: .top)))
@@ -182,6 +190,7 @@ struct DownloadPage: View {
         let effective = SettingsRetention.modeID(days: days, customFlag: retentionForceCustom)
         let options: [ConfigPickerRow.Option] = SettingsRetention.presets.map { preset in
             let key = switch preset {
+            case -1: "retentionImmediate"
             case 0: "retentionNever"
             case 1: "retentionDay1"
             case 7: "retentionDay7"
@@ -189,7 +198,7 @@ struct DownloadPage: View {
             }
             return .init(id: String(preset), label: L(key))
         } + [.init(id: SettingsRetention.customID, label: L("retentionCustom"))]
-        SettingsTrailingLayout(title: L(row.titleKey), detail: L(row.detailKey), synced: row.item.isSynced) {
+        SettingsTrailingLayout(title: L(row.titleKey), detail: L(row.detailKey), synced: row.item.isSynced, syncKeys: row.item.syncKeys) {
             Picker(L(row.titleKey), selection: Binding(
                 get: { effective },
                 set: { pickRetention($0, key: row.configKey, current: days) }
@@ -234,6 +243,7 @@ struct DownloadPage: View {
             ConfigNumberRow(row: .autoMaxConnections, range: 0 ... 128, fallback: 16)
                 .transition(.opacity.combined(with: .move(edge: .top)))
         }
+        if SettingsDownloadRow.cdnCrowd.isVisible(in: ctx) { ConfigToggleRow(row: .cdnCrowd) }
         if SettingsDownloadRow.cdnMulti.isVisible(in: ctx) { cdnMultiRow }
         if SettingsDownloadRow.cdnMaxNodes.isVisible(in: ctx) {
             ConfigNumberRow(row: .cdnMaxNodes, range: 0 ... 8, fallback: 0, specials: [0: L("auto")])
@@ -270,7 +280,7 @@ struct DownloadPage: View {
                 }
             }
         )) {
-            SettingsText(title: L(row.titleKey), detail: L(row.detailKey), synced: row.item.isSynced)
+            SettingsText(title: L(row.titleKey), detail: L(row.detailKey), synced: row.item.isSynced, syncKeys: row.item.syncKeys)
         }
         .tint(Color.fdToggleOn)
         .settingsRow(row.id, failureKey: row.configKey)
@@ -304,7 +314,7 @@ struct DownloadPage: View {
             let options: [ConfigPickerRow.Option] = [.init(id: uaDefault, label: L("userAgentPresetDefault"))]
                 + uaPresets.map { .init(id: $0.id, label: L($0.labelKey)) }
                 + [.init(id: uaCustom, label: L("userAgentPresetCustom"))]
-            SettingsTrailingLayout(title: L("userAgent"), detail: L("userAgentDesc"), synced: true) {
+            SettingsTrailingLayout(title: L("userAgent"), detail: L("userAgentDesc"), synced: true, syncKeys: SettingsCatalog.syncKeys(for: key)) {
                 Picker(L("userAgent"), selection: Binding(get: { effective }, set: { pickUA($0, key: key) })) {
                     ForEach(options) { Text($0.label).tag($0.id) }
                 }

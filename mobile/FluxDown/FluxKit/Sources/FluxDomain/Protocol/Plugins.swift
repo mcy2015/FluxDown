@@ -36,11 +36,13 @@ public struct PluginSettingField: Codable, Sendable, Hashable, Identifiable {
     /// 非空时 UI 在字段旁渲染复制按钮（仅复制文本，绝不执行）。
     public var helperScript: String?
     public var helperLabel: String?
+    /// 是否随云同步上云(缺省 true;manifest `"sync": false` 或 `password` / `folder` 控件为 false)。
+    public var sync: Bool
 
     public var id: String { key }
 
     private enum CodingKeys: String, CodingKey {
-        case key, title, description, widget, options, required, min, max, pattern, helperScript, helperLabel
+        case key, title, description, widget, options, required, min, max, pattern, helperScript, helperLabel, sync
         case settingType = "type"
         case defaultValue = "default"
     }
@@ -58,7 +60,8 @@ public struct PluginSettingField: Codable, Sendable, Hashable, Identifiable {
         max: Double? = nil,
         pattern: String? = nil,
         helperScript: String? = nil,
-        helperLabel: String? = nil
+        helperLabel: String? = nil,
+        sync: Bool = true
     ) {
         self.key = key
         self.title = title
@@ -73,6 +76,7 @@ public struct PluginSettingField: Codable, Sendable, Hashable, Identifiable {
         self.pattern = pattern
         self.helperScript = helperScript
         self.helperLabel = helperLabel
+        self.sync = sync
     }
 
     public init(from decoder: any Decoder) throws {
@@ -90,7 +94,14 @@ public struct PluginSettingField: Codable, Sendable, Hashable, Identifiable {
         pattern = try c.decodeIfPresent(String.self, forKey: .pattern)
         helperScript = try c.decodeIfPresent(String.self, forKey: .helperScript)
         helperLabel = try c.decodeIfPresent(String.self, forKey: .helperLabel)
+        sync = try c.decodeIfPresent(Bool.self, forKey: .sync) ?? true
     }
+}
+
+public struct PluginResolverUrlConflict: Codable, Sendable, Hashable {
+    public let pattern: String
+    public let otherIdentity: String
+    public let otherPattern: String
 }
 
 /// 已安装插件视图（`PluginDto`）。
@@ -102,6 +113,10 @@ public struct PluginDto: Codable, Sendable, Hashable, Identifiable {
     public var homepage: String
     public var enabled: Bool
     public var devMode: Bool
+    /// Empty for public/local/legacy installs; `private` for FluxCloud private installs.
+    public var source: String
+    /// 云同步用安装来源:`market` / `private` / `local` / `dev` / `legacy`;旧主机不下发为空串。
+    public var origin: String
     /// `None` / `Manual` / `CircuitBreaker`。
     public var disabledReason: String
     public var settings: [PluginSettingField]
@@ -114,8 +129,10 @@ public struct PluginDto: Codable, Sendable, Hashable, Identifiable {
     public var subscriptionProviderIds: [String]
     /// `Loaded` / `Failed`；与 `enabled` 独立。
     public var loadStatus: String
-    /// 加载失败原因；成功为空。
+    /// Legacy wire fallback; clients render localized `loadDetail` instead.
     public var loadError: String
+    public var loadDetail: PluginDiagnostic?
+    public var resolverUrlConflicts: [PluginResolverUrlConflict]
 
     public var id: String { identity }
     public var loadFailed: Bool { loadStatus == "Failed" }
@@ -128,6 +145,8 @@ public struct PluginDto: Codable, Sendable, Hashable, Identifiable {
         homepage: String = "",
         enabled: Bool = true,
         devMode: Bool = false,
+        source: String = "",
+        origin: String = "",
         disabledReason: String = "None",
         settings: [PluginSettingField] = [],
         settingsValues: [String: String] = [:],
@@ -135,7 +154,9 @@ public struct PluginDto: Codable, Sendable, Hashable, Identifiable {
         authSupported: Bool = false,
         subscriptionProviderIds: [String] = [],
         loadStatus: String = "Loaded",
-        loadError: String = ""
+        loadError: String = "",
+        loadDetail: PluginDiagnostic? = nil,
+        resolverUrlConflicts: [PluginResolverUrlConflict] = []
     ) {
         self.identity = identity
         self.name = name
@@ -144,6 +165,8 @@ public struct PluginDto: Codable, Sendable, Hashable, Identifiable {
         self.homepage = homepage
         self.enabled = enabled
         self.devMode = devMode
+        self.source = source
+        self.origin = origin
         self.disabledReason = disabledReason
         self.settings = settings
         self.settingsValues = settingsValues
@@ -152,6 +175,8 @@ public struct PluginDto: Codable, Sendable, Hashable, Identifiable {
         self.subscriptionProviderIds = subscriptionProviderIds
         self.loadStatus = loadStatus
         self.loadError = loadError
+        self.loadDetail = loadDetail
+        self.resolverUrlConflicts = resolverUrlConflicts
     }
 
     public init(from decoder: any Decoder) throws {
@@ -163,6 +188,8 @@ public struct PluginDto: Codable, Sendable, Hashable, Identifiable {
         homepage = try c.decodeIfPresent(String.self, forKey: .homepage) ?? ""
         enabled = try c.decode(Bool.self, forKey: .enabled)
         devMode = try c.decodeIfPresent(Bool.self, forKey: .devMode) ?? false
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
+        origin = try c.decodeIfPresent(String.self, forKey: .origin) ?? ""
         disabledReason = try c.decodeIfPresent(String.self, forKey: .disabledReason) ?? "None"
         settings = try c.decodeIfPresent([PluginSettingField].self, forKey: .settings) ?? []
         settingsValues = try c.decodeIfPresent([String: String].self, forKey: .settingsValues) ?? [:]
@@ -171,6 +198,8 @@ public struct PluginDto: Codable, Sendable, Hashable, Identifiable {
         subscriptionProviderIds = try c.decodeIfPresent([String].self, forKey: .subscriptionProviderIds) ?? []
         loadStatus = try c.decodeIfPresent(String.self, forKey: .loadStatus) ?? "Loaded"
         loadError = try c.decodeIfPresent(String.self, forKey: .loadError) ?? ""
+        loadDetail = try? c.decodeIfPresent(PluginDiagnostic.self, forKey: .loadDetail)
+        resolverUrlConflicts = try c.decodeIfPresent([PluginResolverUrlConflict].self, forKey: .resolverUrlConflicts) ?? []
     }
 }
 

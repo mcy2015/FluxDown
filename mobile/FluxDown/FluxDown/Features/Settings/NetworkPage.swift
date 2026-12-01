@@ -35,7 +35,8 @@ struct NetworkPage: View {
         let mode = NetworkProxyMode(wire: form.value("proxy_mode"))
         let readOnly = store.state.isReadOnly
         let isLive = store.state.connection == .live
-        let request = NetworkProxyTest.request(mode: mode, form: form, system: proxy.detection.system)
+        let manualRequest = NetworkProxyTest.manual(form: form)
+        let systemRequest = NetworkProxyTest.system(dto: proxy.detection.system)
         let ruleCount = ProxyRule.enabledCount(form.value("proxy_rules"))
         SettingsPage(title: L("settingsCatProxy"), showsReadOnlyBanner: true) {
             if form.isLoaded {
@@ -44,21 +45,24 @@ struct NetworkPage: View {
                     if ruleCount > 0 { rulesActiveRow(ruleCount) }
                 } footer: {
                     #if FULL_FLAVOR
-                    Text(L("proxyBtNote"))
+                    Text(L("proxyProtocolNote"))
                     #endif
                 }
                 .disabled(readOnly)
 
                 switch mode {
-                case .none:
-                    EmptyView()
                 case .auto:
                     autoSection
                 case .system:
-                    systemSection(request: request, readOnly: readOnly)
-                case .manual:
-                    manualSection(request: request, readOnly: readOnly)
+                    systemSection(request: systemRequest, readOnly: readOnly)
+                case .none, .manual:
+                    EmptyView()
                 }
+                manualSection(mode: mode, readOnly: readOnly)
+                #if FULL_FLAVOR
+                btProxySection(form, readOnly: readOnly)
+                #endif
+                protocolProxySection(form, readOnly: readOnly)
                 if let rules {
                     ProxyRulesSection(model: rules, editMode: $rulesEditMode)
                 }
@@ -82,10 +86,11 @@ struct NetworkPage: View {
         .task(id: SiteAuthKey(hostID: container.host.id, isLive: isLive)) {
             await siteAuth.load(using: container.session, hostID: container.host.id)
         }
-        // 测试参数（模式 / 类型 / 地址 / 端口 / 凭据 / 检测结果）或主机变化后，旧结果不再代表当前配置。
-        .onChange(of: request) { _, _ in proxy.resetTest() }
+        // 两路测试参数各自变化才清各自的结果；切主机两路都清。
+        .onChange(of: manualRequest) { _, _ in proxy.resetTest(.manual) }
+        .onChange(of: systemRequest) { _, _ in proxy.resetTest(.system) }
         .onChange(of: container.host.id) { _, _ in
-            proxy.resetTest()
+            proxy.resetTests()
             rules?.resetExplain()
         }
         .onAppear { if rules == nil { rules = ProxyRulesModel(container: container) } }
@@ -155,7 +160,7 @@ struct NetworkPage: View {
                     SettingsInfoRow(title: L("proxyNoList"), value: dto.noList)
                         .settingsRow("network.system.noList")
                 }
-                if let request { testRow(request) }
+                if let request { testRow(request, test: proxy.systemTest, rowID: "network.system.test", source: .system) }
             }
         } header: {
             Text(L("proxyModeSystem"))
@@ -197,7 +202,7 @@ struct NetworkPage: View {
 
     // MARK: 手动
 
-    private func manualSection(request: ProxyTestRequest?, readOnly: Bool) -> some View {
+    private func manualSection(mode: NetworkProxyMode, readOnly: Bool) -> some View {
         Section {
             typeRow
             ConfigTextRow(
@@ -217,14 +222,67 @@ struct NetworkPage: View {
                 id: NetworkRow.noList.id, key: "proxy_no_list", title: L("proxyNoList"),
                 detail: L("proxyNoListDesc"), prompt: L("proxyNoListPlaceholder")
             )
-            if let request { testRow(request) }
+            testRow(NetworkProxyTest.manual(form: editor.form), test: proxy.manualTest, rowID: NetworkRow.test.id, source: .manual)
         } header: {
             Text(L("proxyModeManual"))
         } footer: {
-            Text(L("proxyModeManualDesc"))
+            Text(mode == .manual ? L("proxyModeManualDesc") : L("proxyManualKeptDesc"))
         }
         .disabled(readOnly)
         .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    #if FULL_FLAVOR
+    // MARK: BitTorrent
+
+    /// GPUI `proxy.rs::bt_section`：总开关；开启后显示「代理来源」「节点连接也走代理」与一条提示。
+    @ViewBuilder
+    private func btProxySection(_ form: SettingsConfigForm, readOnly: Bool) -> some View {
+        let rows = BtProxyRow.visible(form)
+        if !rows.isEmpty {
+            Section(L("proxyBtSection")) {
+                ForEach(rows) { row in
+                    if row == .source {
+                        ConfigPickerRow(
+                            item: row.item,
+                            options: BtProxySource.allCases.map { .init(id: $0.rawValue, label: L($0.titleKey)) },
+                            fallback: BtProxySource.manual.rawValue
+                        )
+                    } else {
+                        ConfigToggleRow(item: row.item)
+                    }
+                }
+                if let hint = BtProxyRow.hint(in: form) {
+                    SettingsStatusLine(text: L(hint), tone: .warning)
+                        .transition(.opacity)
+                }
+            }
+            .disabled(readOnly)
+        }
+    }
+    #endif
+
+    private func protocolProxySection(_ form: SettingsConfigForm, readOnly: Bool) -> some View {
+        let rows = NetworkRow.allCases.filter { $0.group == .protocolProxy }
+        return Section {
+            ForEach(rows) { row in
+                if let item = row.item {
+                    let endpoint = ProxyRule.displayEndpoint(form.value(item.key) ?? "")
+                    let hint = L(row.detailKey ?? "proxyProtocolUrlHint")
+                    ConfigTextRow(
+                        id: row.id, key: item.key, title: L(row.titleKey),
+                        detail: endpoint.isEmpty ? hint : "\(hint) · \(endpoint)",
+                        prompt: L("proxyRuleProxyUrlPlaceholder"),
+                        isSecure: true
+                    )
+                }
+            }
+        } header: {
+            Text(L("proxyProtocolSection"))
+        } footer: {
+            Text(L("proxyProtocolDesc"))
+        }
+        .disabled(readOnly)
     }
 
     /// HTTP / HTTPS / SOCKS4 / SOCKS5：分段控件；辅助功能字号下四段放不下，改用菜单。
@@ -240,10 +298,12 @@ struct NetworkPage: View {
         }
     }
 
-    private func testRow(_ request: ProxyTestRequest) -> some View {
-        NetworkTestRow(test: proxy.test) {
+    private func testRow(
+        _ request: ProxyTestRequest, test: NetworkProxyModel.Test, rowID: String, source: NetworkProxyModel.TestSource
+    ) -> some View {
+        NetworkTestRow(test: test, rowID: rowID) {
             let session = container.session
-            Task { await proxy.runTest(request, using: session) }
+            Task { await proxy.runTest(request, source: source, using: session) }
         }
     }
 }
@@ -254,6 +314,7 @@ struct NetworkPage: View {
 /// 结果行成功 / 失败带图标与触感，延迟数字用 `numericText` 过渡，失败原因可长按选择复制。
 private struct NetworkTestRow: View {
     let test: NetworkProxyModel.Test
+    let rowID: String
     let run: () -> Void
 
     var body: some View {
@@ -264,7 +325,7 @@ private struct NetworkTestRow: View {
             )
             result
         }
-        .settingsRow(NetworkRow.test.id)
+        .settingsRow(rowID)
         .fluxAnimation(.smooth, value: test)
         .sensoryFeedback(trigger: test) { @Sendable _, new in
             switch new {
@@ -373,18 +434,28 @@ private struct NetworkPortRow: View {
 // MARK: - 搜索索引
 
 extension NetworkPage {
-    /// 本页所有可见行：代理模式；手动模式下的手动字段与测试按钮；站点凭据（标题 / 添加 / 全部清除）。
-    /// 系统模式的测试按钮取决于异步检测结果，不进索引。
+    /// 本页所有可见行：代理模式、手动字段与测试按钮、站点规则、站点凭据（标题 / 添加 / 全部清除）。
+    /// 手动字段在配置已加载时始终进索引，不随模式隐藏。系统模式的测试按钮取决于异步检测结果，不进索引。
     static func searchEntries(_ ctx: SettingsSearchContext) -> [SettingsEntry] {
         let name = L("settingsCatProxy")
-        let mode = NetworkProxyMode(wire: ctx.form.value("proxy_mode"))
-        return NetworkRow.visible(mode: mode, isLoaded: ctx.form.isLoaded).map { row in
+        let rows = NetworkRow.visible(isLoaded: ctx.form.isLoaded).map { row in
             SettingsEntry(
                 id: row.id, route: .network, title: L(row.titleKey), detail: row.detailKey.map { L($0) } ?? "",
                 breadcrumb: row.titleKey == row.group.titleKey ? name : "\(name) › \(L(row.group.titleKey))",
                 symbol: row.symbol
             )
         }
+        #if FULL_FLAVOR
+        let bt = BtProxyRow.visible(ctx.form).map { row in
+            SettingsEntry(
+                item: row.item, route: .network, breadcrumb: "\(name) › \(L("proxyBtSection"))",
+                symbol: "point.3.connected.trianglepath.dotted"
+            )
+        }
+        return rows + bt
+        #else
+        return rows
+        #endif
     }
 
     /// 设置首页读数：当前代理模式，启用站点规则时追加规则数（配置未加载时 nil）。

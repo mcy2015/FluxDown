@@ -472,6 +472,28 @@ pub struct PluginFavoriteResultDto {
     pub count: u64,
 }
 
+/// `agent.privatePlugin.list`：FluxCloud 私有商店中当前账号被授权的条目。
+///
+/// 未登录时不发任何云请求，返回 `signedIn:false` 与空列表；已登录但无授权同样是空列表。
+/// 条目复用 [`MarketEntryDto`]（`channel == "private"`，`mirrors` 恒空，`expiresAt` 为授权到期时间）。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PrivatePluginListDto {
+    pub signed_in: bool,
+    pub entries: Vec<crate::daemon::MarketEntryDto>,
+}
+
+/// `agent.privatePlugin.install`：`version` = 用户确认权限时看到的版本；云端当前可装版本不一致时
+/// 以 `marketVersionChanged` 拒绝，由客户端刷新目录后重新确认。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PrivatePluginInstallRequest {
+    pub plugin_id: String,
+    pub version: String,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -582,6 +604,45 @@ pub struct RemoteCommandParams {
     pub delete_files: bool,
 }
 
+/// `agent.remote.commandMany` 单次请求的任务数上限（客户端按此分块；agent 再按云端批量上限拆分）。
+pub const REMOTE_COMMAND_MANY_MAX: usize = 1000;
+
+/// `agent.remote.commandMany` 参数：同一动作批量作用于多条远程任务。
+///
+/// 与逐条 `agent.remote.command` 语义相同：cancel / delete 不依赖目标在线，云端已没有的记录
+/// 视为已达成（从投影移除）；pause / resume 遇到不存在的记录失败为 `notFound` + `remoteTaskGone`。
+/// 重复 id 只处理一次；超过 [`REMOTE_COMMAND_MANY_MAX`] 条返回 `invalidArgument`。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCommandManyParams {
+    pub task_ids: Vec<String>,
+    pub action: RemoteCommandAction,
+    /// 仅 `Delete`：目标设备同时删除已下载文件。
+    #[serde(default)]
+    pub delete_files: bool,
+}
+
+/// 批量远程指令中失败的一条。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCommandFailure {
+    pub task_id: String,
+    pub error: crate::RpcErrorData,
+}
+
+/// `agent.remote.commandMany` 结果：`succeeded` 与 `failed` 互斥，合起来覆盖去重后的全部 id。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCommandManyResult {
+    #[serde(default)]
+    pub succeeded: Vec<String>,
+    #[serde(default)]
+    pub failed: Vec<RemoteCommandFailure>,
+}
+
 /// UI Gateway 运行状态；永远不携带 token 文本。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -683,23 +744,63 @@ pub struct ShellStatusDto {
     pub global_shortcuts: crate::shortcuts::GlobalShortcutsStatusDto,
 }
 
-/// 完成后关机的调度状态（agent 拥有状态机与执行）。
+/// 定时完成动作：关机、睡眠或完全退出桌面应用。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum PowerAction {
+    #[default]
+    Shutdown,
+    Sleep,
+    Quit,
+}
+
+/// Low-speed power actions always allow this many seconds to cancel before execution.
+pub const POWER_LOW_SPEED_WARNING_SECS: u64 = 30;
+
+/// Aggregate download speed must stay strictly below `threshold_bps` for `duration_secs`.
+/// Accepted ranges: 1..=1 GiB/s and 60..=86400 seconds.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PowerLowSpeedCondition {
+    pub threshold_bps: u64,
+    pub duration_secs: u64,
+}
+
+/// 定时电源动作的调度状态（agent 拥有状态机与执行）。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PowerStatusDto {
     /// 已排定的延迟（秒）；`None` = 未启用。
     pub armed_delay_secs: Option<u64>,
-    /// 全部任务结束、真正开始倒计时后的剩余秒数；等待任务完成阶段为 `None`。
+    /// 倒计时剩余秒数；等待触发条件（含 daemon 断连）或未启用时为 `None`。
     pub countdown_remaining_secs: Option<u64>,
+    /// 已排定的操作；未启用时为默认值（旧 agent 缺省 = 关机）。
+    #[serde(default)]
+    pub action: PowerAction,
+    /// `None` retains the completion-based trigger.
+    #[serde(default)]
+    pub low_speed: Option<PowerLowSpeedCondition>,
+    /// Continuous qualifying seconds; `None` while blocked, disconnected, or above the threshold.
+    #[serde(default)]
+    pub low_speed_elapsed_secs: Option<u64>,
 }
 
-/// `agent.power.arm` 参数：全部任务完成后再等待 `delay_secs` 秒关机（0 = 立即）。
+/// `agent.power.arm` 参数：完成模式在 daemon 在线且没有待完成任务时开始 `delay_secs` 倒计时。
+/// `delay_secs = 0`（完成后立即）只在 daemon 在线且有待完成任务时接受。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PowerArmParams {
     pub delay_secs: u64,
+    /// 缺省 = 关机（旧客户端）。
+    #[serde(default)]
+    pub action: PowerAction,
+    /// When present, `delay_secs` is replaced by the fixed cancellable warning interval; `quit` is not supported.
+    #[serde(default)]
+    pub low_speed: Option<PowerLowSpeedCondition>,
 }
 
 /// agent 配置同步状态投影。
@@ -726,6 +827,258 @@ pub struct SyncStatusDto {
     /// 本设备不参与云同步的同步目录键（设备本地，不上云）。
     #[serde(default)]
     pub local_only_keys: Vec<String>,
+    /// 有尚未确认的同步目录新代次时为该代次号：UI 提示「同步新增内容」并调用 `agent.sync.ackGeneration`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_generation: Option<u32>,
+    /// 待处理项数量（见 `agent.sync.pending`）；UI 在同步页显示计数入口。
+    #[serde(default)]
+    pub pending_count: u32,
+}
+
+/// `agent.sync.scope` 结果：按组列出同步项与集合成员。不含任何设置值（凭据 / 路径不经远端外流）。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncScopeDto {
+    pub groups: Vec<SyncScopeGroupDto>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncScopeGroupDto {
+    /// `SyncGroup::id`（`appearance` / `rss` / `plugins` …）。
+    pub id: String,
+    pub items: Vec<SyncScopeItemDto>,
+}
+
+/// 同步范围的一项：设置键、集合范围键，或集合成员。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncScopeItemDto {
+    /// 同步键（`setLocalOnly` 用它切换）。
+    pub key: String,
+    pub kind: SyncScopeItemKind,
+    /// 设置项 = 同步键本身（客户端按键查文案）；成员 = 显示名（订阅名 / 插件名）。
+    pub label: String,
+    pub synced: bool,
+    pub default_synced: bool,
+    /// 用户显式选择过（不同于目录默认值）。
+    pub overridden: bool,
+    pub state: SyncScopeItemState,
+    /// 状态原因稳定码，如 `credentials`、`consent`、`needsPlugin`、`localPackage`、`devMode`、
+    /// `featureMissing`、`needsAppUpdate`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 值含不上云的凭据 / 设备字段。
+    #[serde(default)]
+    pub has_local_fields: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<SyncScopeItemDto>,
+    /// 集合的入站 / 删除策略；只在 `kind = Collection` 时有值（缺省 = 默认策略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<SyncCollectionPolicyDto>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum SyncScopeItemKind {
+    #[default]
+    Setting,
+    Collection,
+    Member,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum SyncScopeItemState {
+    /// 与云端一致。
+    #[default]
+    Synced,
+    /// 本机有待推送的编辑。
+    Dirty,
+    /// 不同步（本机专属）。
+    Local,
+    /// 等待用户处理（见 `reason`）。
+    Pending,
+    /// 此设备不支持（缺功能 / 需更新应用）。
+    Unsupported,
+    /// 此项无法同步（本机安装包、开发模式）。
+    Unsyncable,
+    /// 值超过同步上限，不推送。
+    TooLarge,
+}
+
+/// 集合的入站 / 删除策略（设备本地）。
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCollectionPolicyDto {
+    #[serde(default)]
+    pub incoming: SyncIncoming,
+    #[serde(default)]
+    pub deletes: SyncDeletes,
+    /// 仅 RSS：同步来的订阅在此设备自动下载（关闭后 `autoDownload` 在本机恒为 false 且不回推）。
+    #[serde(default = "default_true")]
+    pub rss_auto_download: bool,
+}
+
+impl Default for SyncCollectionPolicyDto {
+    fn default() -> Self {
+        Self {
+            incoming: SyncIncoming::default(),
+            deletes: SyncDeletes::default(),
+            rss_auto_download: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum SyncIncoming {
+    /// 云端新成员自动加入本机。
+    #[default]
+    Auto,
+    /// 云端新成员进入待处理，确认后加入。
+    Ask,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum SyncDeletes {
+    /// 其他设备删除后本机跟随删除。
+    #[default]
+    Follow,
+    /// 保留本机成员（改为本机专属）。
+    Keep,
+}
+
+/// `agent.sync.setCollectionPolicy` 参数。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCollectionPolicyParams {
+    /// 集合范围键（`rss.sources` / `webhooks.endpoints` / `plugins.installed` / `plugins.settings`）。
+    pub collection: String,
+    pub policy: SyncCollectionPolicyDto,
+}
+
+/// 待处理项。`fields` 只含共享字段（不含凭据），供「补填」表单预填。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPendingDto {
+    pub id: String,
+    pub kind: SyncPendingKind,
+    /// 相关同步键（成员键或集合范围键）。
+    pub key: String,
+    pub label: String,
+    /// 需要补填的字段名（`credentials` 时）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_fields: Vec<String>,
+    #[serde(default)]
+    pub fields: serde_json::Value,
+    /// 批量删除闸门：将被删除的成员显示名。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_device: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum SyncPendingKind {
+    /// 新成员缺凭据（订阅 Cookie / 地址 token、Webhook 地址 / 密钥），补填后创建。
+    Credentials,
+    /// 自动安装的插件等待权限授权。
+    Consent,
+    /// 订阅依赖本机没有的插件。
+    NeedsPlugin,
+    /// 云端新成员等待确认加入（入站策略 `ask`）。
+    Incoming,
+    /// 批量删除闸门：一次删除过多成员，等待确认。
+    BulkDelete,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPendingIdParams {
+    pub id: String,
+}
+
+/// `agent.sync.acceptPending` 参数：`values` = 补填的凭据字段；`BulkDelete` 时 `action` 取
+/// `follow`（跟随删除）/ `keep`（保留在本机）/ `restore`（撤销删除，重新推送）；RSS `Credentials` 时
+/// `action = "urlHasNoCredentials"` 表示「地址不含凭据」：直接用共享字段建订阅，此后该订阅地址正常上云。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAcceptPendingParams {
+    pub id: String,
+    #[serde(default)]
+    pub values: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBulkParams {
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// 覆盖 / 恢复的变更清单（`dryRun`）或执行结果。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBulkPlanDto {
+    pub changes: Vec<SyncBulkChangeDto>,
+    pub applied: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBulkChangeDto {
+    pub key: String,
+    pub label: String,
+    /// `upload`（推送本机值）/ `apply`（写入云端值）/ `delete`（删除本机或云端成员）。
+    pub action: String,
+}
+
+/// 变更记录：应用到本机的一条云端变更（不含值）。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncHistoryEntryDto {
+    pub id: String,
+    pub key: String,
+    pub label: String,
+    /// `changed` / `added` / `removed`。
+    pub change: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    pub at_unix_ms: i64,
+    pub revertible: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncHistoryRevertParams {
+    pub id: String,
 }
 
 /// `agent.sync.setLocalOnly` 参数：把一组同步目录键设为本设备专属（不推送、不接收云端值）或恢复同步。
@@ -735,6 +1088,21 @@ pub struct SyncStatusDto {
 pub struct SyncLocalOnlyParams {
     pub keys: Vec<String>,
     pub local_only: bool,
+    /// 恢复同步（`local_only = false`）时以哪一侧为准；缺省 = 云端（旧客户端语义）。
+    #[serde(default)]
+    pub prefer: SyncPrefer,
+}
+
+/// 重新加入同步时的取向。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum SyncPrefer {
+    /// 丢弃本机值，按云端值落地（云端没有的键用本机值播种）。
+    #[default]
+    Cloud,
+    /// 本机值以当前时刻为编辑时间推送，覆盖云端。
+    Local,
 }
 
 /// 等待本机确认的入站局域网配对请求（对端已输入本机配对码）。
@@ -1009,8 +1377,8 @@ pub struct CaptureCreateGroupParams {
 
 /// `agent.capture.submitTorrentFile` 参数。
 ///
-/// `silent=true`（系统打开 / 关联启动）全选文件直接建任务；`silent=false`（用户主动选择）
-/// 由 daemon 发 BT 文件选择请求。`saveDir` / `queueId` / `startPaused` 缺省维持旧行为
+/// `silent=true`（系统打开 / 关联启动）且「免打扰下载」与「跳过二次选择」偏好均开启时
+/// 全选文件直接建任务；否则（含 `silent=false` 用户主动选择）由 daemon 发 BT 文件选择请求。`saveDir` / `queueId` / `startPaused` 缺省维持旧行为
 /// （daemon 默认目录 / 默认队列 / 立即开始），新建下载表单入口携带表单值。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1512,6 +1880,9 @@ pub struct CategoryRouteDto {
     /// 「其他」分类的目录；空 = 不兜底。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub other_dir: String,
+    /// Visible builtin category identifiers mapped to configured save directories at submission.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub archive_categories: std::collections::BTreeMap<String, String>,
 }
 
 /// [`CategoryRouteDto`] 的单条普通分类规则。
@@ -1557,7 +1928,18 @@ impl CategoryRouteDto {
                 save_dir: category.save_dir.trim().to_owned(),
             })
             .collect::<Vec<_>>();
-        Some(Self { rules, other_dir })
+        let archive_categories = visible()
+            .filter_map(|category| {
+                let kind = category.builtin_type.as_deref()?;
+                let dir = category.save_dir.trim();
+                (kind != "all" && !dir.is_empty()).then(|| (kind.to_owned(), dir.to_owned()))
+            })
+            .collect();
+        Some(Self {
+            rules,
+            other_dir,
+            archive_categories,
+        })
     }
 
     /// 由 `custom_categories` 偏好值构建路由；缺失或无法解析时也返回空规则路由，
@@ -1620,6 +2002,7 @@ mod category_route_helper_tests {
                 save_dir: "/pictures".to_owned(),
             }],
             other_dir: "/other".to_owned(),
+            ..Default::default()
         }
     }
 
@@ -1666,6 +2049,44 @@ mod category_route_helper_tests {
         assert_eq!(
             CategoryRouteDto::from_preference(Some(&as_text)),
             Some(route)
+        );
+    }
+    #[test]
+    fn archive_category_routes_follow_stable_type_not_display_name() {
+        let mut categories = CustomCategoryDto::builtin_defaults();
+        let image = categories
+            .iter_mut()
+            .find(|category| category.builtin_type.as_deref() == Some("image"))
+            .expect("image baseline");
+        image.name = "摄影收藏".to_owned();
+        image.save_dir = " /photos ".to_owned();
+        let route = CategoryRouteDto::from_categories(&categories).expect("route");
+        assert_eq!(
+            route.archive_categories.get("image").map(String::as_str),
+            Some("/photos")
+        );
+        let image = categories
+            .iter_mut()
+            .find(|category| category.builtin_type.as_deref() == Some("image"))
+            .expect("image baseline");
+        image.save_dir = "/new-photos".to_owned();
+        let updated = CategoryRouteDto::from_categories(&categories).expect("updated route");
+        assert_eq!(
+            updated.archive_categories.get("image").map(String::as_str),
+            Some("/new-photos")
+        );
+        assert_eq!(
+            route.archive_categories.get("image").map(String::as_str),
+            Some("/photos")
+        );
+        categories
+            .iter_mut()
+            .for_each(|category| category.visible = false);
+        assert!(
+            CategoryRouteDto::from_categories(&categories)
+                .expect("hidden route")
+                .archive_categories
+                .is_empty()
         );
     }
 }

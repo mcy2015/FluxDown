@@ -41,10 +41,15 @@ pub(crate) fn page(
     }
     sections.extend([
         sidebar_section(ctx),
+        task_list_section(ctx),
         activity_bar_section(ctx, activity_bar),
     ]);
     page.sections(sections)
 }
+
+/// 设备本地偏好 `ui.hide_task_source`（缺省关，不进同步目录；GPUI 与 Web 共用）：下载列表 /
+/// 详情副标题不展示来源站点。与下载能力的 `HIDE_TASK_SOURCE_PREF` 同名（设置能力不依赖下载能力）。
+const HIDE_TASK_SOURCE_PREF: &str = "ui.hide_task_source";
 
 /// 标题栏应用菜单栏显隐：设备本地偏好 `ui.show_menu_bar`（不进同步目录，缺省隐藏），
 /// 由 app 投影到 shell。
@@ -61,7 +66,7 @@ fn title_bar_section(ctx: &SectionContext) -> SettingsSection {
 fn startup_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
     // 托盘由 agent 承载：可用性在运行期探测（Linux 取决于 StatusNotifier 宿主与 appindicator）。
     let shell = ctx.store.read(cx).shell().clone();
-    SettingsSection::new()
+    let section = SettingsSection::new()
         .title(ctx.t("settingsGroupStartupTray"))
         .row(
             ctx.item(
@@ -86,7 +91,19 @@ fn startup_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
                 ctx.pref_switch("start_minimized_to_tray", false),
             )
             .disabled(!shell.tray_available),
+        );
+    if cfg!(windows) {
+        section.row(
+            ctx.item(
+                "trayDownloadStatus",
+                Some("trayDownloadStatusDesc"),
+                ctx.pref_switch("desktop.tray_download_status", true),
+            )
+            .disabled(!shell.tray_available),
         )
+    } else {
+        section
+    }
 }
 
 /// 托盘不可用时用原因替换说明文案，告诉用户关闭窗口后会发生什么。
@@ -198,6 +215,16 @@ fn sidebar_section(ctx: &SectionContext) -> SettingsSection {
         ))
 }
 
+fn task_list_section(ctx: &SectionContext) -> SettingsSection {
+    SettingsSection::new()
+        .title(ctx.t("taskListDisplay"))
+        .row(ctx.item(
+            "hideTaskSource",
+            Some("hideTaskSourceDesc"),
+            ctx.pref_switch(HIDE_TASK_SOURCE_PREF, false),
+        ))
+}
+
 /// `ui.show_sidebar_devices` 三态：未设置 = 有其他设备（云账号其他设备 / 已配对设备）时
 /// 自动显示，与侧栏的判定一致。开关显示有效值。
 ///
@@ -299,13 +326,16 @@ fn integration_switch(ctx: &SectionContext, kind: IntegrationKind) -> Control {
         },
         move |value, cx: &mut App| {
             set.update(cx, |store, cx| {
-                if let Some(key) = opt_out_key(kind) {
+                let opt_out = opt_out_key(kind);
+                if let Some(key) = opt_out {
                     store.set_pref_bool(key, !value, cx);
                 }
                 match kind {
                     IntegrationKind::Autostart => store.set_autostart(value, cx),
-                    IntegrationKind::Torrent => store.set_file_association(value, cx),
-                    IntegrationKind::Scheme(scheme) => store.set_url_protocol(scheme, value, cx),
+                    IntegrationKind::Torrent => store.set_file_association(value, opt_out, cx),
+                    IntegrationKind::Scheme(scheme) => {
+                        store.set_url_protocol(scheme, value, opt_out, cx);
+                    }
                 }
             });
         },

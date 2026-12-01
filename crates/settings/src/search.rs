@@ -91,7 +91,12 @@ fn pages_for(
     referral_visible: bool,
     cx: &mut App,
 ) -> Vec<SettingsPage> {
-    let ctx = SectionContext { store, translator };
+    let ctx = SectionContext {
+        store,
+        translator,
+        open_update_prompt: None,
+        open_account: None,
+    };
     let referral = if referral_visible {
         ReferralPage::Shown(None)
     } else {
@@ -142,7 +147,7 @@ fn flatten(pages: &[SettingsPage]) -> Vec<SettingsSearchEntry> {
                     crumbs.push(heading.as_ref());
                 }
                 let breadcrumb = SharedString::from(crumbs.join(CRUMB_SEPARATOR));
-                for row in section.rows() {
+                for row in section.searchable_rows() {
                     if row.title.is_empty() {
                         continue;
                     }

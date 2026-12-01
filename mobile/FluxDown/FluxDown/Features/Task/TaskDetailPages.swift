@@ -24,6 +24,17 @@ struct TaskDetailGeneralPage: View {
         Section {
             facts
         }
+        #if FULL_FLAVOR
+        if task.protocol == .bt {
+            Section {
+                NavigationLink {
+                    BtFilesScreen(taskId: task.taskId)
+                } label: {
+                    Label(L("btTabFiles"), systemImage: "doc.on.doc")
+                }
+            }
+        }
+        #endif
         Section {
             Button {
                 actions.copyLink(task)
@@ -81,6 +92,7 @@ struct TaskDetailGeneralPage: View {
                 copyable: true,
                 tone: .failure,
                 copyLabel: L("webCopy"),
+                copyValue: task.errorMessage,
                 onCopy: { container.toasts.show(text: L("detailErrorCopied"), tone: .success, systemImage: FluxSymbol.copy) }
             )
         }

@@ -29,7 +29,10 @@ use crate::model::bt_guard::{
     reload_limit,
 };
 use crate::store::SettingsStore;
-use crate::ui::{SettingsRow, SettingsSection, body_text, dropdown_button, empty_state, meta_text};
+use crate::ui::{
+    DROPDOWN_MIN_WIDTH, SettingsRow, SettingsSection, body_text, dropdown_button, empty_state,
+    meta_text,
+};
 
 // 列宽（界面缩放前的 px，经 `text_extent` 伸缩）。
 const COL_TIME: f32 = 132.;
@@ -225,7 +228,7 @@ impl EventsPanel {
             &options,
             SharedString::from(current.unwrap_or_default()),
             false,
-            false,
+            Some(active_theme(cx).text_extent(DROPDOWN_MIN_WIDTH)),
             Rc::new(move |value: SharedString, cx: &mut App| {
                 view.update(cx, |this, cx| apply(this, &value, cx));
             }),
@@ -335,6 +338,10 @@ impl EventsPanel {
             .py(tokens.spacing.xs)
             .border_b_1()
             .border_color(extended.colors.hairline)
+            .when(index + 1 == self.items.len(), |row| {
+                let radius = theme.components().card_radius - extended.stroke.thin;
+                row.rounded_b(radius.max(gpui::Pixels::ZERO))
+            })
             .hover(|style| style.bg(extended.colors.row_hover))
             .text_size(tokens.typography.sm.size)
             .line_height(tokens.typography.sm.line_height)
@@ -464,12 +471,12 @@ impl EventsPanel {
             return empty_state(FluxIcon::Shield, self.t(key), SharedString::default(), cx)
                 .into_any_element();
         }
+        let theme = active_theme(cx);
         let mut table = card(cx)
             .flex()
             .flex_col()
             .w_full()
-            .min_w(active_theme(cx).text_extent(MIN_TABLE_WIDTH))
-            .overflow_hidden();
+            .min_w(theme.text_extent(MIN_TABLE_WIDTH));
         table = table.child(self.header(cx));
         for (index, event) in self.items.iter().enumerate() {
             table = table.child(self.event_row(index, event, cx));

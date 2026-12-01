@@ -17,8 +17,12 @@ pub enum SelectionKind {
     Hls {
         options: Vec<HlsQualityOptionDto>,
     },
+    /// BT 文件选择。`save_dir` = 任务当前保存目录（主机路径，供选择窗预填；旧 daemon 缺省）。
+    #[serde(rename_all = "camelCase")]
     Bt {
         files: Vec<BtFileDto>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        save_dir: String,
     },
     Variant {
         options: Vec<ResolveVariantOptionDto>,
@@ -87,7 +91,7 @@ pub struct PluginSiteDefaultDto {
 }
 
 /// `daemon.plugin.setSiteDefault`：`identity` 为 `None` 时删除该站点记录；否则把该站点
-/// 确认为使用 `identity`（必须是记录里的候选插件之一）。
+/// 确认为使用 `identity`（必须是记录里的候选插件之一，或 `candidates` 之一）。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -95,6 +99,10 @@ pub struct PluginSetSiteDefaultParams {
     pub site: String,
     #[serde(default)]
     pub identity: Option<String>,
+    /// 尚无记录时（如插件页按 `resolverUrlConflicts` 预先选定）一并写入的候选插件；
+    /// 与已有记录的候选合并。旧客户端不发送，此时仍要求记录已存在。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<String>,
 }
 /// `daemon.plugin.archiveRules`：读取已验证包状态；`refresh` 请求显式刷新。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -146,8 +154,15 @@ pub enum SelectionOutcome {
     Hls {
         index: i32,
     },
+    /// 应答 [`SelectionKind::Bt`]：`save_dir` 非空且不同于任务当前目录时，引擎丢弃已暂存的
+    /// 数据、把任务改到该目录后重新开始；缺省 = 沿用当前目录。`custom_name` 是用户改的落盘名
+    /// （单文件种子 = 文件名，多文件种子 = 外层目录名）；缺省 = 种子内名称。
     Bt {
         indices: Vec<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_dir: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_name: Option<String>,
     },
     Variant {
         index: i32,
@@ -163,6 +178,12 @@ pub enum SelectionOutcome {
     Cancelled,
 }
 
+/// [`SelectionRequestDto::deadline_unix_ms`] 的「无截止」取值：daemon 不会自动按默认值解析，
+/// 一直等到客户端答复；任务暂停 / 删除时引擎放弃询问，daemon 随之撤销请求（广播 `SelectionResolved`）；
+/// daemon 关闭时以取消终结；最后一个订阅者离开时保持待处理。客户端据此隐藏倒计时。
+/// JSON 里按 `i64::MAX` 序列化；JavaScript 解析后会失真为 ≥ `Number.MAX_SAFE_INTEGER` 的数。
+pub const SELECTION_NO_DEADLINE: i64 = i64::MAX;
+
 /// daemon 向已订阅连接发布的待选择请求。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -172,7 +193,16 @@ pub struct SelectionRequestDto {
     pub task_id: String,
     pub kind: SelectionKind,
     pub default_choice: SelectionOutcome,
+    /// 到点由 daemon 按 `default_choice` 自动解析的时刻；[`SELECTION_NO_DEADLINE`] = 不自动解析。
     pub deadline_unix_ms: i64,
+}
+
+impl SelectionRequestDto {
+    /// 是否有自动解析的截止时刻（否则客户端不显示倒计时）。
+    #[must_use]
+    pub fn has_deadline(&self) -> bool {
+        self.deadline_unix_ms != SELECTION_NO_DEADLINE
+    }
 }
 
 /// 客户端对待选择请求的终局答复。
@@ -218,6 +248,10 @@ pub struct DaemonRuntimeStatsDto {
     /// 「完成后关机」「空闲退出」等联动必须把它们算作仍有工作。
     #[serde(default)]
     pub retry_pending_tasks: u32,
+    /// In-flight local verification / finalization jobs. Missing on older daemons:
+    /// consumers must not infer that it is safe to execute a low-speed power action.
+    #[serde(default)]
+    pub local_work_count: Option<u32>,
 }
 
 /// daemon 托管组件标识。
@@ -299,6 +333,55 @@ pub struct DaemonSeedLocalParams {
     /// `true` = 该任务永不因分享率 / 时长 / 不活跃限制停止做种（任务级限制全部「不限制」）。
     #[serde(default)]
     pub unlimited: bool,
+    /// 生成的种子格式：`v1`（缺省）/ `v2` / `hybrid`；给了 `torrentPath` 时忽略。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    /// 生成私有种子（只经种子里的 tracker 找对端）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub private: bool,
+    /// 分片大小（字节，2 的幂且 ≥ 16384）；`0` = 按内容大小自动选择。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub piece_length: u32,
+    /// 写入种子的 HTTP 源（BEP 19 `url-list`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_seeds: Vec<String>,
+    /// 写入种子的注释。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    /// 写入 info 字典的来源标记（会改变 info hash，私有站点用它区分同内容的种子）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// 任务以超级做种模式做种（同 `daemon.task.setSuperSeeding`）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub super_seeding: bool,
+    /// 只在给了 `torrentPath` 时有意义：信任 `path` 下的数据与种子一致，不做哈希校验直接做种。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_check: bool,
+    /// 非空 = 同时把生成的 `.torrent` 写到 daemon 主机的这个绝对路径（已存在则覆盖）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub torrent_output: String,
+    /// `true` = 只生成种子文件、不建任务：此时必须给 `torrentOutput`，结果的 `taskId` 为空。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub create_only: bool,
+}
+
+/// `daemon.task.hash` 参数。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonTaskHashParams {
+    pub task_id: String,
+    /// 摘要算法：[`crate::HASH_ALGORITHMS`] 之一（也接受 `sha-256` 等带连字符写法）。
+    pub algorithm: String,
+}
+
+/// `daemon.task.hash` 结果。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct TaskHashResult {
+    /// 记入任务的哈希，格式同 [`TaskDto::file_hash`]。
+    pub file_hash: String,
 }
 
 /// `daemon.task.seedLocal` 结果。`duplicate = true` 表示同一个种子（info hash）已被另一任务
@@ -312,6 +395,9 @@ pub struct SeedLocalResultDto {
     pub duplicate: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub existing_name: String,
+    /// 写出的 `.torrent` 路径（请求带了 `torrentOutput` 时）；没有则为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub torrent_path: String,
 }
 
 /// `daemon.task.btStatus` 参数。
@@ -363,7 +449,8 @@ pub struct BtTrackerDto {
     /// 最近一次成功 announce 返回的 peer 数；未知缺省。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peers: Option<u64>,
-    /// 失败原因的简短归类（qBittorrent 风格，如 `Timed out`）；非失败为空。
+    /// 失败原因的简短归类（qBittorrent 风格，如 `Timed out`），或汇报成功时 tracker 附带的
+    /// 警告；都没有为空。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
     /// 失败的原始错误文本（供「复制错误」）；非失败为空。
@@ -375,6 +462,18 @@ pub struct BtTrackerDto {
     /// 预计下次 announce 的 unix 秒；0 = 未知。
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub next_announce_at: i64,
+    /// 所在层级（BEP 12，从 0 起；会话追加的 tracker 排在种子自带的层之后）。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub tier: u32,
+    /// tracker 报告的做种数（announce 或 scrape）；未知缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeders: Option<u32>,
+    /// tracker 报告的下载中对端数；未知缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leechers: Option<u32>,
+    /// tracker 统计的完成次数（scrape `downloaded`）；未知缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded: Option<u32>,
 }
 
 /// 一个已连接 peer。
@@ -446,6 +545,18 @@ fn default_peer_action() -> String {
 }
 
 fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_zero_u16(value: &u16) -> bool {
+    *value == 0
+}
+
+fn is_zero_u8(value: &u8) -> bool {
     *value == 0
 }
 
@@ -543,6 +654,27 @@ pub struct BtGuardCountsDto {
     pub file: u32,
 }
 
+/// 一条客户端名字规则（云名单下发的只读展示形态；本机规则存 `bt_guard_client_rules`，元素同形）。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BtGuardClientRuleDto {
+    pub id: String,
+    /// `peerIdPrefix` | `clientName`。
+    pub field: String,
+    /// `prefix` | `contains`。
+    pub op: String,
+    pub value: String,
+    /// `allow` | `throttle` | `choke` | `ban`。
+    pub action: String,
+    /// `seeding` | `downloading` | `always`。
+    pub when: String,
+    /// 仅 `ban` 使用。
+    pub ban_minutes: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
 /// `daemon.bt.guard.state` 结果。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -556,6 +688,9 @@ pub struct BtGuardStateDto {
     pub cloud: BtGuardCloudStatusDto,
     pub filter_sources: Vec<BtGuardFilterSourceDto>,
     pub counts: BtGuardCountsDto,
+    /// 云名单下发的名字规则（按匹配顺序；云名单失效时仍列出但不生效）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloud_rules: Vec<BtGuardClientRuleDto>,
 }
 
 /// 一条过滤条目。
@@ -828,16 +963,645 @@ pub struct BtPeerCountsDto {
     pub dead: u32,
 }
 
+/// 任务视角的 DHT 状态（[`BtDhtDto::state`]）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum BtDhtState {
+    /// 设置里关闭了 DHT。
+    Disabled,
+    /// 私有种子（BEP 27）不走 DHT。
+    Private,
+    /// 已启用，但 BT 会话未运行（没有在跑的 BT 任务）。
+    Idle,
+    /// 会话在运行，DHT 却没能启动（只靠 tracker / PeX）。
+    Unavailable,
+    /// 运行中，节点数见 [`BtDhtDto`]。
+    Running,
+    /// 对端发送了本端不认识的状态。
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// `daemon.task.btStatus` 的 DHT 实况。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BtDhtDto {
+    pub state: BtDhtState,
+    /// IPv4 路由表节点数（会话级，所有 BT 任务共享）；非 `running` 为 0。
+    #[serde(default)]
+    pub nodes_v4: u32,
+    /// IPv6 路由表节点数；非 `running` 或只走 IPv4 时为 0。
+    #[serde(default)]
+    pub nodes_v6: u32,
+}
+
 /// `daemon.task.btStatus` 结果：任务的 peer 与 tracker 实况。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct BtStatusDto {
-    /// DHT 是否启用（影响无 tracker 时的发现能力）。
+    /// 设置里的 DHT 开关（旧客户端只认它）。
     pub dht_enabled: bool,
+    /// 任务视角的 DHT 实况；旧 daemon 缺省（客户端退回只看 `dht_enabled`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dht: Option<BtDhtDto>,
     pub peer_counts: BtPeerCountsDto,
     pub trackers: Vec<BtTrackerDto>,
     pub peers: Vec<BtPeerDto>,
+    /// info hash（小写十六进制）：v1 / 混合种子为 SHA-1，纯 v2 种子为截断的 SHA-256；未知为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub info_hash: String,
+    /// v2 info hash（SHA-256，小写十六进制）；v1 种子为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub info_hash_v2: String,
+    /// HTTP 源（BEP 19 webseed）实况；没有则为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_seeds: Vec<BtWebSeedDto>,
+}
+
+/// 一个 HTTP 源（webseed）。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BtWebSeedDto {
+    pub url: String,
+    /// `idle` / `downloading` / `backingOff` / `disabled`。
+    /// `pending` = 已保存待挂载；`rejected` = 当前句柄未接受已保存的来源。
+    pub state: String,
+    /// 从它下载的字节。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub downloaded: u64,
+    /// 最近一次错误；无则为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
+/// `daemon.task.btFiles` 结果：BT 任务的文件表（不含 padding 文件）。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BtFilesDto {
+    /// 能否改优先级 / 重命名：任务未完成且已取得种子元数据。
+    pub editable: bool,
+    pub files: Vec<BtTaskFileDto>,
+}
+
+/// [`BtFilesDto`] 的一行。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BtTaskFileDto {
+    /// 种子内的文件下标（与 `btSelectionRequest` 的 `BtFileDto.index` 同一编号）。
+    pub index: u32,
+    /// 任务目录内的相对路径（`/` 分隔）；重命名过的文件为当前路径。
+    pub path: String,
+    pub size: u64,
+    /// 已下载并校验通过的字节。
+    pub downloaded: u64,
+    /// 优先级：见 [`BT_FILE_PRIORITY_SKIP`] 等常量。
+    pub priority: u8,
+}
+
+/// BT 文件优先级：不下载。
+pub const BT_FILE_PRIORITY_SKIP: u8 = 0;
+/// BT 文件优先级：普通（默认）。
+pub const BT_FILE_PRIORITY_NORMAL: u8 = 1;
+/// BT 文件优先级：高。
+pub const BT_FILE_PRIORITY_HIGH: u8 = 6;
+/// BT 文件优先级：最高。
+pub const BT_FILE_PRIORITY_MAXIMUM: u8 = 7;
+
+/// `daemon.task.setFilePriorities` 的一项。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BtFilePriorityDto {
+    pub index: u32,
+    /// `0..=7`；界面只用 [`BT_FILE_PRIORITY_SKIP`] / `NORMAL` / `HIGH` / `MAXIMUM` 四档。
+    pub priority: u8,
+}
+
+/// `daemon.task.setFilePriorities` 参数：只改列出的文件，其余不变。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SetTaskFilePrioritiesParams {
+    pub task_id: String,
+    pub priorities: Vec<BtFilePriorityDto>,
+}
+
+/// `daemon.task.renameBtFile` 参数。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RenameBtFileParams {
+    pub task_id: String,
+    pub index: u32,
+    /// 任务目录内的新相对路径（`/` 分隔，可带子目录）；不得越出任务目录或与其他文件重名。
+    pub path: String,
+}
+
+/// `daemon.task.moveStorage` 参数。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MoveTaskStorageParams {
+    pub task_id: String,
+    /// 新的保存目录（daemon 主机上的绝对路径）。
+    pub save_dir: String,
+}
+
+/// `daemon.task.setBtLimits` 参数：缺省字段保持不变，`0` = 不限。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SetTaskBtLimitsParams {
+    pub task_id: String,
+    /// 任务级下载限速（字节/秒），写入 [`TaskDto::bt_download_limit_bps`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_limit_bps: Option<i64>,
+    /// 任务级上传限速（字节/秒），与 [`TaskDto::seed_upload_limit_bps`] 是同一个值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_limit_bps: Option<i64>,
+}
+
+/// `daemon.task.setSuperSeeding` 参数。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SetTaskSuperSeedingParams {
+    pub task_id: String,
+    pub enabled: bool,
+}
+
+/// `daemon.task.addWebSeed` parameters.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddTaskWebSeedParams {
+    pub task_id: String,
+    /// Absolute HTTP or HTTPS resource or mirror root (BEP 19).
+    pub url: String,
+}
+
+/// `daemon.bt.portStatus` 结果：BT 监听端口与端口映射实况。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BtPortStatusDto {
+    /// BT 会话是否在运行（没有 BT 任务时会话不创建，也就没有映射）。
+    pub running: bool,
+    /// 实际监听端口；0 表示未报告监听端口。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub listen_port: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mappings: Vec<BtPortMappingDto>,
+}
+
+/// 一个端口的映射状态。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BtPortMappingDto {
+    /// `tcp` / `udp`。
+    pub protocol: String,
+    pub internal_port: u32,
+    /// 路由器上的外部端口；未知为 0。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub external_port: u32,
+    /// `upnp` / `natPmp` / `pcp`；尚未成功为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub method: String,
+    /// 外网地址；未知为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub external_ip: String,
+    /// `pending` / `mapped` / `failed`。
+    pub state: String,
+    /// 失败原因；非失败为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
+/// `daemon.task.ed2kStatus` 参数。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonEd2kStatusParams {
+    pub task_id: String,
+}
+
+/// 本机在 eD2K 服务器上的 ID 类型：HighID 可被公网回连，LowID 位于 NAT / 防火墙之后。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Ed2kIdKind {
+    /// 当前没有登录任何服务器。
+    #[default]
+    None,
+    Low,
+    High,
+}
+
+/// eD2K 监听端口的 UPnP 映射状态。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Ed2kUpnpStatus {
+    /// 设置里未启用，或监听器尚未启动。
+    #[default]
+    Disabled,
+    /// 正在查找网关 / 建立映射。
+    Pending,
+    Mapped,
+    /// 没有 IGD 网关或映射被拒绝。
+    Failed,
+}
+
+/// 本机 eD2K 网络状态（进程级，所有 eD2K 任务共用）。`daemon.ed2k.idCheck` 的结果，
+/// 也是 [`Ed2kStatusDto::network`]。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Ed2kNetworkDto {
+    pub id: Ed2kIdKind,
+    /// 服务器分配的 client ID；未登录为 0。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub client_id: u32,
+    /// 当前会话（或本次检测）所用服务器 `host:port`；没有为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server: String,
+    /// 实际监听的 TCP 端口；监听器未启动为 0。
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub listen_port: u16,
+    pub upnp: Ed2kUpnpStatus,
+    /// UPnP 网关报告的公网 IP；未知为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub external_ip: String,
+    /// `upnp` 为 `failed` 时各方式 / 网关给出的原因（映射器原文，英文）；其余为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upnp_error: String,
+    pub upnp_enabled: bool,
+    pub kad_enabled: bool,
+    /// Kad 引导节点数（nodes.dat 订阅缓存）。
+    pub kad_nodes: u32,
+    /// 可用服务器数（手填 + 订阅，去重后）。
+    pub server_count: u32,
+    /// `daemon.ed2k.idCheck` 未能登录任何服务器时的原因；其余情况为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+/// `daemon.ed2k.idCheck` 的检测目标。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Ed2kIdCheckTarget {
+    /// 已登录服务器时报告当前会话，否则同 `list`。
+    #[default]
+    Auto,
+    /// 只报告当前会话，不发起连接；没有会话时结果的 `id` 为 `none`。
+    Session,
+    /// 向服务器列表（手填 + 订阅）并发登录，取第一个应答。
+    List,
+    /// 只向 `server` 指定的服务器登录。
+    Server,
+}
+
+/// `daemon.ed2k.idCheck` 参数（整体可省略，等同 `{target: "auto"}`）。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Ed2kIdCheckParams {
+    #[serde(default)]
+    pub target: Ed2kIdCheckTarget,
+    /// `target = server` 时要登录的服务器 `host:port`（IP 或域名）；其余目标忽略。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server: String,
+}
+
+/// `daemon.ed2k.kadBootstrap` 的节点来源。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Ed2kKadBootstrapSource {
+    /// 已知节点（nodes.dat 缓存）。
+    #[default]
+    Known,
+    /// 先从网址取 nodes.dat（`url` 为空时用已配置的订阅地址），再联系取到的节点。
+    Url,
+    /// `host` + `port` 指定的单个节点。
+    Node,
+}
+
+/// `daemon.ed2k.kadBootstrap` 参数。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Ed2kKadBootstrapParams {
+    #[serde(default)]
+    pub source: Ed2kKadBootstrapSource,
+    /// `source = node`：节点的 IP 或域名。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    /// `source = node`：节点的 Kad UDP 端口。
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub port: u16,
+    /// `source = url`：nodes.dat 地址；空 = 用已配置的订阅地址。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+}
+
+/// `daemon.ed2k.kadBootstrap` 结果：一次真实的 Kad 引导握手。应答的节点与它们告知的节点
+/// 已并入已知节点缓存（`ed2k_nodes_dat_count` 随 `ConfigChanged` 更新）。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Ed2kKadBootstrapDto {
+    /// 发过握手请求的节点数。
+    pub contacted: u32,
+    /// 应答的节点数；0 = Kad 网络当前不可达（或该节点已下线）。
+    pub responded: u32,
+    /// 应答里新告知的节点数。
+    pub discovered: u32,
+    /// 引导后已知节点缓存里的节点数。
+    pub node_count: u32,
+    /// 本次联系与发现的节点（应答的在前，至多 100 个）。
+    pub nodes: Vec<Ed2kKadNodeDto>,
+    /// 没有可联系的节点时的原因（地址无法解析、网址取不到节点、没有已知节点）；其余情况为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+/// eD2K 任务的运行阶段。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Ed2kTaskPhase {
+    /// 任务没有在运行。
+    #[default]
+    Idle,
+    /// 正在向服务器 / Kad 找源。
+    Searching,
+    Downloading,
+    /// 没有可用的源，等待下一轮找源或重询冷却结束（见 `nextSearchAt`）。
+    Waiting,
+    /// 全部块已下完，正在读盘终验。
+    Verifying,
+}
+
+/// 源的发现途径。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Ed2kPeerOrigin {
+    #[default]
+    Server,
+    Kad,
+}
+
+/// 源的连接状态。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Ed2kPeerState {
+    /// 已发现，尚未连接。
+    #[default]
+    Known,
+    /// 正在连接 / 握手 / 申请上传槽。
+    Connecting,
+    /// 在对端上传队列里排队（名次见 `queueRank`）。
+    Queued,
+    Transferring,
+    /// 持有上传槽的空闲连接，等待分配下一个块。
+    Connected,
+    /// 最近申请过上传槽，冷却到 `retryAt` 后才会再次申请。
+    Cooldown,
+    /// 连接 / 传输失败，本轮不再使用（原因见 `message`）。
+    Failed,
+    /// 发来的数据未通过校验，已拉黑。
+    Banned,
+}
+
+/// eD2K 任务的一个源。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Ed2kPeerDto {
+    /// HighID 源的 `ip:port`；LowID 源为空（见 `lowId`）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub addr: String,
+    /// LowID 源的 client ID（经服务器回调中转连接）；HighID 源为 0。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub low_id: u32,
+    pub origin: Ed2kPeerOrigin,
+    pub state: Ed2kPeerState,
+    /// 对端上传队列名次；未排队为 0。
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub queue_rank: u32,
+    /// 对端客户端软件与版本（握手上报，如 `eMule 0.50a`）；未知为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client: String,
+    /// 对端昵称（握手上报）；未知为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nickname: String,
+    /// 从该源下载并通过校验的字节，加上当前块已收到的字节。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub downloaded: u64,
+    /// 下载速度（字节/秒），按相邻两次采样折算。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub down_bps: u64,
+    /// 对端持有的块数；尚未握手缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<u32>,
+    /// 正在从该源下载的块序号；未在传输缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<u32>,
+    /// 最近一次失败的原因；未失败为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+    /// 可以再次向该源申请上传槽的 unix 秒；不在冷却为 0。
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub retry_at: i64,
+}
+
+/// 源数量汇总（按 [`Ed2kPeerState`] 计数，`total` 为全部已知源）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Ed2kPeerCountsDto {
+    pub total: u32,
+    pub transferring: u32,
+    pub connected: u32,
+    pub queued: u32,
+    pub connecting: u32,
+    pub cooldown: u32,
+    pub failed: u32,
+    pub banned: u32,
+}
+
+/// 服务器来源。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Ed2kServerSource {
+    /// 设置里手动填写。
+    #[default]
+    Manual,
+    /// server.met 订阅。
+    Subscription,
+}
+
+/// 服务器找源状态。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Ed2kServerStatus {
+    /// 正在登录 / 查询。
+    #[default]
+    Querying,
+    /// 最近一次查询成功（返回的源数见 `sources`，可能为 0）。
+    Working,
+    /// 最近一次登录或查询失败（原因见 `message`）。
+    NotWorking,
+}
+
+/// 本任务查询过的一台 eD2K 服务器。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Ed2kServerDto {
+    /// `host:port`。
+    pub addr: String,
+    pub source: Ed2kServerSource,
+    pub status: Ed2kServerStatus,
+    /// 本机当前登录的会话服务器（LowID 回调经它中转）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub connected: bool,
+    /// 最近一次查询返回的源数；尚无结果或失败缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<u32>,
+    /// 失败原因；非失败为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+    /// 最近一次查询结束的 unix 秒；尚无结果为 0。
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub last_query_at: i64,
+}
+
+/// Kad 找源阶段。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Ed2kKadPhase {
+    /// 本次运行尚未做过 Kad 找源。
+    #[default]
+    Idle,
+    /// 向引导节点握手。
+    Bootstrapping,
+    /// 迭代查找离文件哈希最近的节点。
+    FindingNodes,
+    /// 向最近的节点查询源。
+    Searching,
+    /// 最近一轮已结束。
+    Done,
+}
+
+/// Kad 节点的来历。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Ed2kKadNodeOrigin {
+    /// nodes.dat 订阅里的引导节点。
+    #[default]
+    Bootstrap,
+    /// 其它节点在应答里告知的节点。
+    Discovered,
+}
+
+/// 本机与 Kad 节点的交互进度。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Ed2kKadNodeState {
+    /// 已发现，未向它发过请求。
+    #[default]
+    Known,
+    /// 已发请求，未收到应答。
+    Queried,
+    /// 收到过它的应答。
+    Responded,
+}
+
+/// 一个 Kad 节点。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Ed2kKadNodeDto {
+    /// `ip:udpPort`。
+    pub addr: String,
+    /// Kad ID（32 位小写十六进制）。
+    pub id: String,
+    pub origin: Ed2kKadNodeOrigin,
+    pub state: Ed2kKadNodeState,
+    /// 节点自报的 TCP 端口；未知为 0。
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub tcp_port: u16,
+    /// Kad 协议版本；未知为 0。
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub version: u8,
+}
+
+/// 任务的 Kad 找源实况。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Ed2kKadDto {
+    pub phase: Ed2kKadPhase,
+    /// 本轮使用的引导节点数。
+    pub bootstrap_nodes: u32,
+    /// 应答过的节点数。
+    pub responded: u32,
+    /// 经网络新发现的节点数（不含引导节点）。
+    pub discovered: u32,
+    /// 最近一轮经 Kad 找到的源数。
+    pub sources: u32,
+    /// 最近一轮结束的 unix 秒；尚未完成过为 0。
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub last_search_at: i64,
+    /// 离文件哈希最近的节点（按 XOR 距离升序，至多 100 个）。
+    pub nodes: Vec<Ed2kKadNodeDto>,
+}
+
+/// `daemon.task.ed2kStatus` 结果：任务的源、服务器、Kad 与本机网络实况。
+/// 任务未在运行时 `phase` 为 `idle`，`peers` / `servers` / `kad` 为空，`network` 仍有效。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Ed2kStatusDto {
+    pub phase: Ed2kTaskPhase,
+    /// 预计下一次找源 / 申请上传槽的 unix 秒；未知为 0。
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub next_search_at: i64,
+    /// 文件的 eD2K 哈希（32 位小写十六进制）。
+    pub file_hash: String,
+    /// 文件块总数（每块 9.28 MB）。
+    pub parts_total: u32,
+    /// 已下完并通过校验的块数。
+    pub parts_done: u32,
+    /// 当前生效的同时连接源数上限（由任务线程数推导，1..=8）。
+    pub max_sources: u32,
+    /// 任务的线程数设置（`daemon.task.setSegments` 写入的值）；0 = 自动。
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub segments: i32,
+    pub network: Ed2kNetworkDto,
+    pub peer_counts: Ed2kPeerCountsDto,
+    /// 已按活跃度排序（传输中 → 排队 → 连接中 → 其余）。
+    pub peers: Vec<Ed2kPeerDto>,
+    /// 本次运行查询过的服务器。
+    pub servers: Vec<Ed2kServerDto>,
+    pub kad: Ed2kKadDto,
 }
 /// `daemon.task.torrentShare` 参数。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -864,6 +1628,9 @@ pub struct TorrentShareDto {
     /// `.torrent` 内容（base64）；未请求或库里没有种子字节（纯磁力任务）时缺省。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub torrent_b64: Option<String>,
+    /// v2 info hash（SHA-256，小写十六进制）；v1 种子为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub info_hash_v2: String,
 }
 
 /// `daemon.task.createMany` 单次调用的条目上限；客户端须按块拆分更大的导入。
@@ -1175,6 +1942,11 @@ pub struct TaskDto {
     /// 记录下载真正完成（status→3）的时刻，不含插件 hook 后处理耗时。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub completed_at: String,
+    /// 落盘文件的哈希记录，格式 `algo=hexhash`（小写，`algo` ∈ [`crate::HASH_ALGORITHMS`]；
+    /// 空 = 尚未计算）。校验和校验通过、下载完成后自动计算或 `daemon.task.hash` 写入；
+    /// 重新下载时清空。只对 status=3 有意义。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file_hash: String,
     /// Source page URL captured by the browser extension (empty = none).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub referrer: String,
@@ -1188,13 +1960,20 @@ pub struct TaskDto {
     /// `torrent-file://local` 哨兵，客户端「复制链接」应优先取本字段。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub origin_url: String,
-    /// Auto 路由或站点规则标签（可追溯性）：Auto 为 `direct` /
+    /// 任务出口「链路」标签（可追溯性）：Auto 为 `direct` /
     /// `direct:sampled` / `direct:pinned` / `direct:failover` /
     /// `proxy:cached` / `proxy:sampled` / `proxy:failover`（代理类标签带
     /// 候选来源后缀 `:system`/`:manual`）；站点规则为 `rule:direct` /
-    /// `rule:system` / `rule:manual` / `rule:custom`；空串 = 非 Auto 且未命中规则。
+    /// `rule:system` / `rule:manual` / `rule:custom`；全局代理为 `global:direct` /
+    /// `global:bypass` / `global:manual` / `global:system` / `global:pac`；任务级代理为
+    /// `task:proxy` / `task:direct`；协议代理覆盖为 `protocol:direct` / `protocol:proxy`；
+    /// BT 会话为 `bt:direct` / `bt:trackers:{manual,system}` / `bt:all:{manual,system}`
+    ///（BT 协议代理覆盖生效时为 `protocol:proxy`）。空串 = 尚未启动过（或出口构建失败退回全局直连）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub auto_route: String,
+    /// Non-secret task overrides from the unified property editor.
+    #[serde(default, skip_serializing_if = "crate::TaskPropertiesDto::is_empty")]
+    pub properties: crate::TaskPropertiesDto,
     /// 加速来源累计字节（多 CDN / 智能代理 / 多网卡）；源站 = 已下载 − 三者之和。
     #[serde(default, skip_serializing_if = "is_default_source_bytes")]
     pub source_bytes: crate::TaskSourceBytesDto,
@@ -1245,6 +2024,18 @@ pub struct TaskDto {
     /// 任务级做种上传限速（字节/秒），0 = 未设置（跟随全局）。
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub seed_upload_limit_bps: i64,
+    /// BT 选片：按文件顺序下载（qBittorrent「按顺序下载」）。false = 最稀有优先。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bt_sequential: bool,
+    /// BT 选片：先下载每个选中文件首尾各 1% 的块（qBittorrent「先下载首尾文件块」）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bt_first_last_pieces_first: bool,
+    /// 任务级 BT 下载限速（字节/秒），0 = 不限（`daemon.task.setBtLimits`）。
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub bt_download_limit_bps: i64,
+    /// 超级做种（`daemon.task.setSuperSeeding`）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bt_super_seeding: bool,
 }
 
 // `TaskDto` 默认值字段不上线：二十万任务的全表传输里它们占了约三分之一字节。反序列化端
@@ -1465,6 +2256,40 @@ pub struct SettingFieldDto {
     /// 辅助脚本按钮文案（空则用默认文案）。
     #[serde(default)]
     pub helper_label: Option<String>,
+    /// Per-client display text keyed by locale; technical values remain unchanged.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub localizations:
+        std::collections::BTreeMap<String, crate::plugin_i18n::SettingLocalizationDto>,
+    /// 是否随云同步上云；manifest `"sync": false` 或 `password` / `folder` 控件为 `false`。
+    #[serde(default = "default_true")]
+    pub sync: bool,
+}
+
+/// `daemon.plugin.removals` 结果：用户 / 同步执行卸载留下的删除事实（identity → 卸载时刻 unix 毫秒）。
+/// 插件从列表消失但没有删除记录（目录丢失、被隔离）不算卸载，云同步据此只重装不推墓碑。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRemovalsDto {
+    pub removals: std::collections::BTreeMap<String, i64>,
+}
+
+/// `daemon.plugin.updateSettings` 宽松模式（`lenient: true`）的结果：合法键已写入，被拒的键逐条返回。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettingsUpdateResultDto {
+    pub ok: bool,
+    #[serde(default)]
+    pub rejected: Vec<PluginSettingRejectionDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettingRejectionDto {
+    pub key: String,
+    pub message: String,
 }
 
 /// plugin 层嗅探规则包（`daemon.plugin.sniffRules`）：`pack` 为 `null` 表示从未有过插件规则
@@ -1576,12 +2401,18 @@ pub struct PluginDto {
     /// manifest resolvers[0].match.urls（glob，语义见 url_glob_match）。
     #[serde(default)]
     pub resolver_urls: Vec<String>,
+    /// 已安装插件列表中的 resolver URL 重叠提示。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolver_url_conflicts: Vec<PluginResolverUrlConflictDto>,
     /// `Loaded` / `Failed`；与 `enabled` 独立，手动禁用的插件仍可能已加载。
     #[serde(default = "default_plugin_load_status")]
     pub load_status: String,
-    /// 加载失败的可读原因；成功时为空。
+    /// Generic safe fallback for clients that do not understand `loadDetail`.
     #[serde(default)]
     pub load_error: String,
+    /// Redacted load failure category and safe arguments; omitted for loaded plugins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_detail: Option<crate::PluginFailureDetail>,
     /// manifest `contributes`：视图 / 命令 / 嗅探规则贡献点。
     #[serde(default)]
     pub contributions: PluginContributionsDto,
@@ -1604,6 +2435,27 @@ pub struct PluginDto {
     /// 桌面端据此重新挂载桌面脚本视图。旧 daemon 不下发时为 0。
     #[serde(default)]
     pub package_revision: u64,
+    /// 安装来源：空 = 公开市场 / 本机包 / 旧版安装；`"private"` = FluxCloud 私有商店
+    /// （不受公开市场更新 / 撤回影响，由私有目录单独对账）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// 云同步用安装来源：`market` / `private` / `local` / `dev` / `legacy`（旧版安装、来源未知）。
+    /// 只有 `market` / `private`（以及市场索引有同 identity 的 `legacy`）可跨设备同步。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginResolverUrlConflictDto {
+    pub pattern: String,
+    pub other_identity: String,
+    pub other_pattern: String,
+    /// 重叠所在站点的站点键（同 `PluginSiteDefaultDto.site`），可据此设置站点默认插件；
+    /// 两侧主机都是通配或非层级 URL（`magnet:` 等）时为空，同插件重复声明恒为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 /// 插件贡献点（镜像 `engine::plugin::ContributesDecl`）。
@@ -1786,6 +2638,32 @@ pub struct SetTaskSegmentsParams {
     pub segments: i32,
 }
 
+/// `daemon.task.setProxy` 参数：修改未完成 HTTP / FTP 任务的出口。
+///
+/// 活跃任务立即重建连接，失败任务立即重试；暂停 / 排队任务保留原状态。
+/// 不支持续传的源站可能从头下载，直播可能出现缺口；无需重启宿主。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetTaskProxyParams {
+    pub task_id: String,
+    /// 空 = 跟随全局与站点规则；也接受 `direct://` / `system://`。
+    pub proxy_url: String,
+}
+
+/// `daemon.task.setPiecePicking` 参数：修改 BT 任务的选片方式（对齐 qBittorrent 右键
+/// 「按顺序下载」「先下载首尾文件块」）。缺省字段保持不变；两项都关 = 最稀有优先。
+/// 下载中的任务从下一个请求的块起生效，其余状态下次开始时生效。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SetTaskPiecePickingParams {
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequential: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_last_pieces_first: Option<bool>,
+}
+
 /// `daemon.task.verify` 结论。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1872,6 +2750,12 @@ pub struct MarketEntryDto {
     /// 插件桌面视图声明的网络主机（授权界面展示）。
     #[serde(default)]
     pub network_hosts: Vec<String>,
+    /// 渠道标记：公开市场条目无此字段；FluxCloud 私有目录恒为 `"private"`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// 私有条目的授权到期时间（RFC 3339）；缺省 / `null` = 永久（公开条目恒缺省）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 /// 从市场安装请求体。
@@ -1884,6 +2768,39 @@ pub struct MarketInstallRequest {
     /// 由客户端刷新目录后重新确认。缺省 = 不钉版本。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+}
+
+/// `daemon.plugin.installPrivate` 参数：agent 已校验 sha256 的包 blob + FluxCloud 私有目录条目。
+///
+/// 条目 `channel` 必须为 `"private"`；`mirrors` 被忽略（私有包只经 agent 票据下载）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInstallPrivateParams {
+    pub blob_id: String,
+    pub entry: MarketEntryDto,
+}
+
+/// 一条私有插件撤回：`yanked == "malicious"` 的 `(pluginId, version)`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateRevocationDto {
+    pub plugin_id: String,
+    pub version: String,
+}
+
+/// `daemon.plugin.revokePrivate` 参数：agent 从 FluxCloud 私有目录取得的撤回清单。
+///
+/// `scope`：云端声明的「该账号曾有授权的插件」全集；存在时 `revoked` 是 scope 内插件的权威全集，
+/// daemon 据此解封已不在清单里的私有撤回。缺省（旧版云端）= 只增不清，不解封。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRevokePrivateParams {
+    pub revoked: Vec<PrivateRevocationDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Vec<String>>,
 }
 
 /// `daemon.plugin.consent` 参数：`permissions` / `networkHosts` 必须与插件当前请求的集合完全相等。
@@ -1987,7 +2904,7 @@ pub struct GroupDto {
     pub name: String,
     /// 原始分享/清单链接（展示/复制用）。
     pub source_url: String,
-    /// 组根目录（子任务落盘 = 本值 + 清单条目的相对路径）。
+    /// 组根目录（= 基础保存目录 + 成员公共目录；子任务落盘 = 本值 + 去掉公共目录后的相对路径）。
     pub save_dir: String,
     /// Unix 秒级时间戳（字符串）。
     pub created_at: String,
@@ -2037,11 +2954,11 @@ pub struct CreateGroupRequest {
     /// 原始分享/清单链接（组行 `source_url`，展示/复制用）。
     #[serde(default)]
     pub source_url: String,
-    /// 组名（空 = 组根目录直接用 `save_dir`）。
+    /// 组名（仅用于显示，不参与目录）；全体成员共享公共目录时宿主改用该目录名。
     #[serde(default)]
     pub group_name: String,
-    /// 基础保存目录（组根目录 = `save_dir/sanitize(group_name)`）；
-    /// 空 = 使用全局默认保存目录。
+    /// 基础保存目录；组根 = 本目录 + 全体成员相对路径的公共目录，成员按去掉公共目录后的
+    /// 相对路径落在组根下（磁盘布局与 `rel_path` 一致）。空 = 使用全局默认保存目录。
     #[serde(default)]
     pub save_dir: String,
     /// 命名队列 ID（空 = 默认队列）。
@@ -2083,12 +3000,14 @@ pub struct CreateGroupRequest {
     pub items: Vec<GroupItemRequest>,
 }
 
-/// 创建任务组响应（`POST /api/v1/groups`）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 创建任务组响应（`POST /api/v1/groups`）。只有一个条目时不建组，直接建普通任务：
+/// 此时 `groupId` 为空、`taskId` 为新任务 ID；建组时 `taskId` 为空。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct CreateGroupResponse {
     pub group_id: String,
+    pub task_id: String,
 }
 
 /// 前置预解析请求（`POST /api/v1/resolve/preview`）。只读、不建任务、
@@ -2668,6 +3587,10 @@ pub struct RssItemDto {
     pub guid: String,
     pub title: String,
     pub link: String,
+    /// Number of available description image thumbnails.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(default = 0))]
+    pub image_count: u8,
     /// enclosure 直链（空 = 回退 `link`）。
     pub enclosure_url: String,
     /// enclosure 声明大小（字节，0 = 未知）。
@@ -2920,8 +3843,8 @@ pub enum WsServerMsg {
     QueuesChanged { queues: Vec<QueueDto> },
     /// 单任务队列归属变化（move_task_to_queue 定向广播）。
     TaskQueueChanged { task_id: String, queue_id: String },
-    /// Auto 路由或站点规则标签的落定/变更（详情面板「链路」行）。
-    /// `route` wire 标签同 `TaskDto.autoRoute`；恒非空（空串 = 非 Auto 且未命中规则，不广播）。
+    /// 任务出口「链路」标签的落定/变更（详情面板「链路」行）。
+    /// `route` wire 标签同 `TaskDto.autoRoute`；恒非空（空串不广播）。
     TaskRouteChanged { task_id: String, route: String },
     /// 队列位置全量替换（首次发布 / 用户调整顺序导致整表重排）；按 `order` 升序。
     QueuePositionsChanged { positions: Vec<QueuePositionDto> },
@@ -3262,7 +4185,7 @@ pub struct TrackerSubRefreshResponse {
     pub error: String,
 }
 
-/// ED2K 服务器订阅刷新结果（`POST /api/v1/ed2k/server-sub/refresh`）。
+/// ED2K 服务器订阅刷新结果（`daemon.ed2k.serverSubscription.refresh`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -3271,6 +4194,26 @@ pub struct Ed2kServerSubRefreshResponse {
     pub success: bool,
     /// 去重合并后的唯一服务器（`ip:port`）数。
     pub server_count: i64,
+    /// 成功拉取的源数。
+    pub ok_sources: i64,
+    /// 尝试的订阅源总数。
+    pub total_sources: i64,
+    /// 缓存更新时间（Unix 秒；本次未成功时沿用旧值）。
+    pub updated_at: i64,
+    /// 失败源的错误摘要（`源: 原因`，`; ` 拼接）：任一源失败即非空，含 `success = true` 的部分失败；
+    /// 全部源成功时为空。
+    pub error: String,
+}
+
+/// Kad 节点（nodes.dat）订阅刷新结果（`daemon.ed2k.nodesSubscription.refresh`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Ed2kNodesSubRefreshResponse {
+    /// 至少一个订阅源拉取成功。
+    pub success: bool,
+    /// 去重合并后的 Kad 引导节点数。
+    pub node_count: i64,
     /// 成功拉取的源数。
     pub ok_sources: i64,
     /// 尝试的订阅源总数。
@@ -3423,7 +4366,7 @@ pub struct TokenResponse {
     pub note: String,
 }
 
-/// 首次运行状态（`GET /api/v1/setup/status`，**无鉴权**）。
+/// 首次运行状态（`GET /api/v1/setup/status`，无鉴权，不回传引导码）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -3432,15 +4375,24 @@ pub struct SetupStatusResponse {
     pub setup_required: bool,
     /// 访问密钥最短长度（前端提示与校验用，避免两端各写一份常量）。
     pub min_length: i64,
+    /// 密钥仍空且已装入一次性引导码。不回传密文。
+    #[serde(default)]
+    pub needs_bootstrap: bool,
 }
 
-/// 首次运行设置访问密钥请求（`POST /api/v1/setup`，**无鉴权**）。
+/// 首次运行设置访问密钥请求（`POST /api/v1/setup`）。
+///
+/// 密钥仍空时必须携带与 `<agent data_dir>/setup-bootstrap` 一致的引导码
+/// （body 字段或 `X-FluxDown-Bootstrap`），否则 401。已设密钥时 409。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SetupRequest {
     /// 用户设定的访问密钥；规则见 `config::validate_access_key`。
     pub token: String,
+    /// 一次性引导码。密钥仍空时必填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3462,7 +4414,7 @@ pub struct ComponentFfmpegStatus {
     pub managed_version: String,
     /// 系统 PATH 中探测到的 ffmpeg 路径（无论是否生效；空 = 无）。
     pub system_path: String,
-    /// 当前平台是否提供托管安装（BtbN 构建）。`false` = macOS 等——Web UI 隐藏
+    /// 当前平台是否提供托管安装（FFmpeg-Builds 构建）。`false` = macOS 等——Web UI 隐藏
     /// 托管安装区块，只引导系统 PATH / 手动指定，避免反复弹「不支持安装」。
     pub managed_supported: bool,
 }

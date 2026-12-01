@@ -1,8 +1,19 @@
 // 插件与托管组件 DTO。
 
+import type { PluginFailureDetail } from './error';
+
 export interface SettingOptionDto {
   value: string;
   label: string;
+}
+
+/** Per-locale presentation text for one manifest setting. */
+export interface SettingLocalizationDto {
+  title?: string;
+  description?: string;
+  helperLabel?: string;
+  /** Existing technical option value → translated display label. */
+  options?: Record<string, string>;
 }
 
 /** 声明式设置项。 */
@@ -23,6 +34,10 @@ export interface SettingFieldDto {
   /** 非空时 UI 在字段旁渲染复制按钮（仅复制文本，绝不执行）。 */
   helperScript: string | null;
   helperLabel: string | null;
+  /** Optional client-localized manifest presentation text; never changes setting values. */
+  localizations?: Record<string, SettingLocalizationDto>;
+  /** 是否随云同步上云；manifest `"sync": false` 或 `password` / `folder` 控件为 false；旧 daemon 缺省 = true。 */
+  sync?: boolean;
 }
 
 export type PluginRisk = "standard" | "elevated" | "full";
@@ -179,10 +194,14 @@ export interface PluginDto {
   subscriptionProviderIds: string[];
   /** manifest resolvers[0].match.urls（glob，供扩展判断页面是否可由插件解析）。 */
   resolverUrls: string[];
+  /** resolver URL 重叠提示；`site` = 可设站点默认插件的站点键（主机无法确定时缺省）。 */
+  resolverUrlConflicts?: { pattern: string; otherIdentity: string; otherPattern: string; site?: string }[];
   /** `Loaded` / `Failed`；与 `enabled` 独立。 */
   loadStatus: string;
-  /** 加载失败原因；成功为空。 */
+  /** Legacy load failure fallback; do not display (older daemons may send raw errors). */
   loadError: string;
+  /** Safe structured detail for a failed load, if supplied by the daemon. */
+  loadDetail?: PluginFailureDetail;
   /** manifest `contributes`：视图 / 命令 / 嗅探规则。 */
   contributions: PluginContributionsDto;
   /** 风险等级（由权限推导）。 */
@@ -197,6 +216,32 @@ export interface PluginDto {
   packageDir?: string;
   /** 插件包修订号：包代码被替换（安装 / 升级 / dev 安装 / dev 重载）后变化，只做相等比较；旧 daemon 不下发。 */
   packageRevision?: number;
+  /** 安装来源：空 / 缺省 = 公开市场 / 本机包 / 旧版安装；`private` = FluxCloud 私有商店。 */
+  source?: string;
+  /**
+   * 云同步用安装来源：`market` / `private` / `local` / `dev` / `legacy`（旧版安装、来源未知）。
+   * 只有 `market` / `private`（以及市场索引有同 identity 的 `legacy`）可跨设备同步；旧 daemon 缺省。
+   */
+  origin?: PluginOrigin;
+}
+
+/** `PluginDto.origin`。 */
+export type PluginOrigin = 'market' | 'private' | 'local' | 'dev' | 'legacy';
+
+/** `daemon.plugin.removals`：用户 / 同步执行卸载留下的删除事实（identity → 卸载时刻 unix 毫秒）。 */
+export interface PluginRemovalsDto {
+  removals: Record<string, number>;
+}
+
+export interface PluginSettingRejectionDto {
+  key: string;
+  message: string;
+}
+
+/** `daemon.plugin.updateSettings` 宽松模式（`lenient: true`）的结果：合法键已写入，被拒的键逐条返回。 */
+export interface PluginSettingsUpdateResultDto {
+  ok: boolean;
+  rejected: PluginSettingRejectionDto[];
 }
 
 /** 插件平台登录请求。 */
@@ -247,6 +292,10 @@ export interface MarketEntryDto {
   permissions: string[];
   /** 插件桌面视图声明的网络主机。 */
   networkHosts: string[];
+  /** 渠道：公开市场条目缺省；FluxCloud 私有目录恒为 `private`。 */
+  channel?: string;
+  /** 私有条目的授权到期时间（RFC 3339）；缺省 / null = 永久。 */
+  expiresAt?: string | null;
 }
 
 /** daemon 托管组件标识。 */

@@ -7,7 +7,7 @@
 import type { CustomCategoryDto } from '../../../lib/rpc'
 import { compileWildcard } from '../../../lib/categoryRoute'
 import { compileEngineRegex } from '../../rss/filter'
-import { shareUrl } from './task'
+import { extensionOf, shareUrl } from './task'
 import type { DownloadTaskView } from './task'
 
 type Matcher =
@@ -131,6 +131,12 @@ export class CategoryIndex {
     return this.firstIndexById.get(id) ?? -1
   }
 
+  private static nameMatches(rule: CategoryRule, name: string, ext: string | null): boolean {
+    const matcher = rule.matcher
+    if (matcher.type === 'extensions') return ext !== null && matcher.set.has(ext)
+    return matcher.type === 'regex' && matcher.regex !== null && matcher.regex.test(name)
+  }
+
   /** `ext` 为任务扩展名（`view.categoryExtension` 预计算：文件名优先，空名回退 URL 末段）；扫描多条规则时由调用方算一次传入，省略则读预计算值。 */
   private static ruleMatches(rule: CategoryRule, view: DownloadTaskView, ext: string | null = view.categoryExtension): boolean {
     const matcher = rule.matcher
@@ -140,30 +146,41 @@ export class CategoryIndex {
       case 'other':
         return false
       case 'extensions':
-        return ext !== null && matcher.set.has(ext)
       case 'regex':
-        return matcher.regex !== null && matcher.regex.test(view.name)
+        return CategoryIndex.nameMatches(rule, view.name, ext)
       case 'url':
         return matcher.regex !== null && matcher.regex.test(shareUrl(view))
     }
   }
 
-  /** 任务是否属于分类 `id`；未知 id 视为不匹配。 */
   matches(id: string, view: DownloadTaskView): boolean {
     const index = this.firstIndexById.get(id)
     if (index === undefined) return false
     const rule = this.rules[index] as CategoryRule
+    const override = view.dto?.properties?.category ?? ''
+    if (override !== '') return rule.matcher.type === 'all' || id === override
+    if (rule.matcher.type === 'all') return true
     if (rule.matcher.type === 'other') return !this.specific.some((other) => CategoryIndex.ruleMatches(other, view))
     return CategoryIndex.ruleMatches(rule, view)
   }
 
-  /** 任务命中的首个（非 all/other）分类 id；无 → `builtin_other`。网址规则固定优先。 */
   categoryOf(view: DownloadTaskView): string {
+    const override = view.dto?.properties?.category ?? ''
+    if (override !== '') return override
     const isUrl = (rule: CategoryRule): boolean => rule.matcher.type === 'url'
     const hit =
       this.specific.find((rule) => isUrl(rule) && CategoryIndex.ruleMatches(rule, view)) ??
       this.specific.find((rule) => !isUrl(rule) && CategoryIndex.ruleMatches(rule, view))
     return hit ? hit.dto.id : BUILTIN_OTHER_ID
+  }
+
+  /** 种子成员没有独立来源地址，只按文件名匹配。 */
+  categoryOfFileName(name: string): string | undefined {
+    if (name === '') return undefined
+    const ext = name.lastIndexOf('.') > 0 ? extensionOf(name) : null
+    return this.rules.find((rule, index) =>
+      this.firstIndexById.get(rule.dto.id) === index && CategoryIndex.nameMatches(rule, name, ext),
+    )?.dto.id
   }
 
   /**
@@ -172,6 +189,14 @@ export class CategoryIndex {
    * 供一次扫描得出全部分类计数（对应 Rust `CategoryIndex::for_each_match`）。
    */
   forEachMatch(view: DownloadTaskView, emit: (id: string) => void): void {
+    const override = view.dto?.properties?.category ?? ''
+    if (override !== '') {
+      for (let index = 0; index < this.rules.length; index += 1) {
+        const rule = this.rules[index] as CategoryRule
+        if (this.firstIndexById.get(rule.dto.id) === index && (rule.matcher.type === 'all' || rule.dto.id === override)) emit(rule.dto.id)
+      }
+      return
+    }
     let specificHit = false
     let otherIds: string[] | null = null
     const ext = view.categoryExtension

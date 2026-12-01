@@ -212,6 +212,32 @@ fn drilldown_collapses_transition_directories_and_up_skips_them() {
 }
 
 #[test]
+fn export_includes_checked_files_outside_search_with_paths_and_effective_sizes() {
+    use crate::components::selection_bar::export_task_info_text;
+
+    let mut first = file("first", "same.bin", "first", 50);
+    first.variants.push(variant("large", 150));
+    let mut model = ManifestSelection::new(vec![
+        first,
+        file("second", "same.bin", "second/nested", 0),
+        file("unchecked", "skip.bin", "", 20),
+    ]);
+    model.toggle_file(2);
+    assert!(model.set_variant(0, Some("large")));
+    model.set_search("skip.bin");
+
+    assert_eq!(
+        export_task_info_text(
+            "Name\tURL\tSize (bytes)".to_owned(),
+            model.selected_export_rows()
+        ),
+        "Name\tURL\tSize (bytes)\nfirst/same.bin\t\t150\nsecond/nested/same.bin\t\t"
+    );
+    model.clear();
+    assert_eq!(model.selected_export_rows().count(), 0);
+}
+
+#[test]
 fn explicit_variant_controls_token_size_and_unknown_statistics_only_for_its_item() {
     let mut item = file("opaque-episode", "original.bin", "folder", 50);
     item.variants = vec![variant("large", 150), variant("unknown", 0)];
@@ -236,7 +262,18 @@ fn explicit_variant_controls_token_size_and_unknown_statistics_only_for_its_item
     assert!(model.set_variant(0, Some("unknown")));
     let stat = model.selection_stat();
     assert_eq!((stat.size, stat.unknown), (20, 1));
-    assert_eq!(model.group_items()[0].size, 0);
+    let items = model.group_items();
+    assert_eq!(
+        (items[0].resolver_item.as_str(), items[0].size),
+        ("opaque-episode@unknown", 0)
+    );
+    assert_eq!(
+        crate::components::selection_bar::export_task_info_text(
+            "Name\tURL\tSize (bytes)".to_owned(),
+            model.selected_export_rows()
+        ),
+        "Name\tURL\tSize (bytes)\nfolder/original.bin\t\t\nother.bin\t\t20"
+    );
     model.toggle_file(0);
     assert_eq!(
         (model.selection_stat().count, model.selection_stat().unknown),
@@ -309,4 +346,58 @@ fn empty_selection_cannot_build_a_group_even_when_visible_files_exist() {
             .build_request(&base, "name", "", "", "", false)
             .is_some()
     );
+}
+
+fn row_labels(model: &ManifestSelection) -> Vec<String> {
+    model
+        .rows()
+        .iter()
+        .map(|row| match row {
+            ManifestRow::Directory { label, .. } => format!("dir:{label}"),
+            ManifestRow::File { index, .. } => model.items()[*index].name.clone(),
+        })
+        .collect()
+}
+
+#[test]
+fn name_sort_orders_numeric_file_and_directory_names_naturally() {
+    let model = ManifestSelection::new(vec![
+        file("a", "10", "", 1),
+        file("b", "100", "", 1),
+        file("c", "2", "", 1),
+        file("d", "1", "", 1),
+        file("e", "20", "", 1),
+        file("f", "101", "", 1),
+        file("g", "x", "10", 1),
+        file("h", "x", "2", 1),
+        file("i", "x", "1", 1),
+    ]);
+    assert_eq!(
+        row_labels(&model),
+        [
+            "dir:1", "dir:2", "dir:10", "1", "2", "10", "20", "100", "101"
+        ]
+    );
+}
+
+#[test]
+fn name_sort_keeps_text_digit_runs_and_same_name_ids_stable() {
+    let model = ManifestSelection::new(vec![
+        file("z", "a10.bin", "", 1),
+        file("y", "a2.bin", "", 1),
+        file("x", "dup", "", 1),
+        file("w", "dup", "", 1),
+    ]);
+    assert_eq!(row_labels(&model), ["a2.bin", "a10.bin", "dup", "dup"]);
+    let dup_ids: Vec<_> = model
+        .rows()
+        .iter()
+        .filter_map(|row| match row {
+            ManifestRow::File { index, .. } if model.items()[*index].name == "dup" => {
+                Some(model.items()[*index].id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dup_ids, ["w", "x"]);
 }

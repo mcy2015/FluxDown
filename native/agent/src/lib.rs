@@ -7,6 +7,7 @@ pub mod analytics;
 pub mod api_host;
 #[cfg(feature = "desktop")]
 mod app_icon;
+mod assistant;
 pub mod background_effects;
 pub mod bt_guard;
 mod bundle_watch;
@@ -26,6 +27,7 @@ pub mod egress;
 pub mod embedded;
 pub mod event_hub;
 mod event_pump;
+mod failure_notice;
 pub mod gateway;
 #[cfg(feature = "desktop")]
 mod hotkey;
@@ -41,6 +43,7 @@ pub mod permission;
 pub mod platform;
 pub mod plugin_revocation;
 pub mod power;
+pub mod private_plugin;
 pub mod remote;
 pub mod runtime;
 pub mod server_mode;
@@ -54,6 +57,7 @@ pub mod supervisor;
 pub mod sync;
 mod system_proxy;
 mod task_events;
+mod tls;
 pub mod update;
 mod web_assets;
 

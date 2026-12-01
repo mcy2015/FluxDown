@@ -162,44 +162,125 @@ fn textarea_field(
 pub(crate) enum SubscriptionKind {
     BtTrackers,
     Ed2kServers,
+    /// Kad 引导节点（nodes.dat）订阅。
+    Ed2kNodes,
+}
+
+/// 订阅条数从哪里读。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountSource {
+    /// 数订阅缓存里的条目（按宿主写缓存时的拼接符）。
+    Cache {
+        key: &'static str,
+        format: ListFormat,
+    },
+    /// 宿主直接给出的整数键（缓存是二进制，无法按分隔符计数）。
+    Integer(&'static str),
+}
+
+impl CountSource {
+    fn count(self, store: &SettingsStore) -> u64 {
+        match self {
+            Self::Cache { key, format } => {
+                u64::try_from(format.count(&store.daemon_str(key))).unwrap_or(u64::MAX)
+            }
+            Self::Integer(key) => non_negative(store.daemon_i64(key)),
+        }
+    }
+}
+
+/// 整数条数：负数 / 哨兵按 0。
+fn non_negative(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
 }
 
 impl SubscriptionKind {
-    fn cache_key(self) -> &'static str {
+    fn count_source(self) -> CountSource {
         match self {
-            Self::BtTrackers => "bt_tracker_sub_cache",
-            Self::Ed2kServers => "ed2k_server_sub_cache",
-        }
-    }
-    /// 订阅缓存的存储格式（与宿主写缓存时的拼接符一致）。
-    fn cache_format(self) -> ListFormat {
-        match self {
-            Self::BtTrackers => ListFormat::Lines,
-            Self::Ed2kServers => ListFormat::Comma,
+            Self::BtTrackers => CountSource::Cache {
+                key: "bt_tracker_sub_cache",
+                format: ListFormat::Lines,
+            },
+            Self::Ed2kServers => CountSource::Cache {
+                key: "ed2k_server_sub_cache",
+                format: ListFormat::Comma,
+            },
+            Self::Ed2kNodes => CountSource::Integer("ed2k_nodes_dat_count"),
         }
     }
     fn updated_at_key(self) -> &'static str {
         match self {
             Self::BtTrackers => "bt_tracker_sub_updated_at",
             Self::Ed2kServers => "ed2k_server_sub_updated_at",
+            Self::Ed2kNodes => "ed2k_nodes_dat_updated_at",
         }
     }
     fn method(self) -> &'static str {
         match self {
             Self::BtTrackers => method::DAEMON_BT_TRACKER_SUBSCRIPTION_REFRESH,
             Self::Ed2kServers => method::DAEMON_ED2K_SERVER_SUBSCRIPTION_REFRESH,
+            Self::Ed2kNodes => method::DAEMON_ED2K_NODES_SUBSCRIPTION_REFRESH,
         }
     }
     fn action(self) -> &'static str {
         match self {
             Self::BtTrackers => "btTrackerRefresh",
             Self::Ed2kServers => "ed2kServerRefresh",
+            Self::Ed2kNodes => "ed2kNodesRefresh",
         }
     }
     fn prefix(self) -> &'static str {
         match self {
             Self::BtTrackers => "btTrackerSub",
             Self::Ed2kServers => "ed2kServerSub",
+            Self::Ed2kNodes => "ed2kNodesSub",
+        }
+    }
+}
+
+/// 上一次「立即更新」的结果。`success` 与 `error` 可同时出现：至少一个源成功（缓存已更新），
+/// 但 `error` 非空说明有源失败，必须让用户看到（Web `refreshStatus.ts::classifyRefresh` 同语义）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RefreshStatus {
+    Ok,
+    /// 成功但有源失败；内容是 daemon 给出的「源: 原因」摘要。
+    Partial(String),
+    Failed,
+}
+
+impl RefreshStatus {
+    /// daemon 刷新响应 → 状态；调用本身失败（`None`）或 `success` 缺失 / 为假都算失败。
+    fn from_response(response: Option<&serde_json::Value>) -> Self {
+        let Some(response) = response else {
+            return Self::Failed;
+        };
+        if response.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
+            return Self::Failed;
+        }
+        match response
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+        {
+            Some(detail) if !detail.is_empty() => Self::Partial(detail.to_owned()),
+            _ => Self::Ok,
+        }
+    }
+
+    /// 存入 store 的 transient：`true` = 失败，字符串 = 部分失败的摘要，其余 = 正常。
+    fn to_transient(&self) -> serde_json::Value {
+        match self {
+            Self::Ok => json!(false),
+            Self::Partial(detail) => json!(detail),
+            Self::Failed => json!(true),
+        }
+    }
+
+    fn from_transient(value: Option<&serde_json::Value>) -> Self {
+        match value {
+            Some(serde_json::Value::Bool(true)) => Self::Failed,
+            Some(serde_json::Value::String(detail)) => Self::Partial(detail.clone()),
+            _ => Self::Ok,
         }
     }
 }
@@ -220,15 +301,10 @@ pub(crate) fn status_item(
     SettingsRow::custom(move |_, _, _, cx: &mut App| {
         let tokens = active_theme(cx).tokens();
         let snapshot = store.read(cx);
-        let count = kind
-            .cache_format()
-            .count(&snapshot.daemon_str(kind.cache_key()));
+        let count = kind.count_source().count(snapshot);
         let updated_at = snapshot.daemon_i64(kind.updated_at_key());
         let busy = snapshot.is_busy(kind.action());
-        let last_failed = snapshot
-            .transient(kind.action())
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
+        let refresh_status = RefreshStatus::from_transient(snapshot.transient(kind.action()));
         let status = translator.text_with(&format!("{prefix}Status"), &[("n", &count.to_string())]);
         let time = if updated_at > 0 {
             translator.text_with(
@@ -237,6 +313,13 @@ pub(crate) fn status_item(
             )
         } else {
             never.to_string()
+        };
+        let issue: Option<SharedString> = match &refresh_status {
+            RefreshStatus::Ok => None,
+            RefreshStatus::Failed => Some(failed.clone()),
+            RefreshStatus::Partial(detail) => Some(SharedString::from(
+                translator.text_with("subscriptionUpdatePartial", &[("error", detail.as_str())]),
+            )),
         };
         let click_store = store.clone();
         h_flex()
@@ -250,16 +333,12 @@ pub(crate) fn status_item(
                     .child(body_text(cx).child(SharedString::from(status)))
                     .child(
                         meta_text(cx)
-                            .text_color(if last_failed {
+                            .text_color(if issue.is_some() {
                                 tokens.colors.destructive
                             } else {
                                 tokens.colors.muted_foreground
                             })
-                            .child(if last_failed {
-                                failed.clone()
-                            } else {
-                                SharedString::from(time)
-                            }),
+                            .child(issue.unwrap_or_else(|| SharedString::from(time))),
                     ),
             )
             .child(
@@ -283,13 +362,8 @@ pub(crate) fn status_item(
                             json!({}),
                             cx,
                             move |store, result, cx| {
-                                let ok = result
-                                    .as_ref()
-                                    .ok()
-                                    .and_then(|value| value.get("success"))
-                                    .and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false);
-                                store.set_transient(kind.action(), json!(!ok), cx);
+                                let status = RefreshStatus::from_response(result.as_ref().ok());
+                                store.set_transient(kind.action(), status.to_transient(), cx);
                             },
                         );
                     });
@@ -310,7 +384,71 @@ pub(crate) fn format_unix(secs: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::ListFormat;
+    use super::{CountSource, ListFormat, SubscriptionKind, non_negative};
+
+    #[test]
+    fn ed2k_nodes_count_reads_integer_key_others_count_cache() {
+        assert_eq!(
+            SubscriptionKind::Ed2kNodes.count_source(),
+            CountSource::Integer("ed2k_nodes_dat_count")
+        );
+        assert!(matches!(
+            SubscriptionKind::Ed2kServers.count_source(),
+            CountSource::Cache {
+                format: ListFormat::Comma,
+                ..
+            }
+        ));
+        assert!(matches!(
+            SubscriptionKind::BtTrackers.count_source(),
+            CountSource::Cache {
+                format: ListFormat::Lines,
+                ..
+            }
+        ));
+        assert_eq!(SubscriptionKind::Ed2kNodes.prefix(), "ed2kNodesSub");
+        assert_eq!(SubscriptionKind::Ed2kNodes.action(), "ed2kNodesRefresh");
+    }
+
+    #[test]
+    fn refresh_status_surfaces_partial_failure_and_round_trips_transient() {
+        use super::RefreshStatus;
+        use serde_json::json;
+
+        let partial = json!({"success": true, "error": " https://x/nodes.dat: not a server.met "});
+        assert_eq!(
+            RefreshStatus::from_response(Some(&partial)),
+            RefreshStatus::Partial("https://x/nodes.dat: not a server.met".to_owned())
+        );
+        assert_eq!(
+            RefreshStatus::from_response(Some(&json!({"success": true, "error": ""}))),
+            RefreshStatus::Ok
+        );
+        assert_eq!(
+            RefreshStatus::from_response(Some(&json!({"success": false, "error": "a: timeout"}))),
+            RefreshStatus::Failed
+        );
+        assert_eq!(RefreshStatus::from_response(None), RefreshStatus::Failed);
+
+        for status in [
+            RefreshStatus::Ok,
+            RefreshStatus::Failed,
+            RefreshStatus::Partial("a: x".to_owned()),
+        ] {
+            assert_eq!(
+                RefreshStatus::from_transient(Some(&status.to_transient())),
+                status
+            );
+        }
+        assert_eq!(RefreshStatus::from_transient(None), RefreshStatus::Ok);
+    }
+
+    #[test]
+    fn ed2k_nodes_integer_count_clamps_negative_to_zero() {
+        assert_eq!(non_negative(-1), 0);
+        assert_eq!(non_negative(0), 0);
+        assert_eq!(non_negative(1_234), 1_234);
+    }
 
     #[test]
     fn comma_list_is_edited_one_per_line() {

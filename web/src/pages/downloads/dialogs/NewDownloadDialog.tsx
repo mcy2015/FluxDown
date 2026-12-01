@@ -1,37 +1,39 @@
 // 新建下载：字段、顺序与提交语义对齐 GPUI `pages/new_download.rs`（纯规则见 `model.ts`）。
 //
-// - 链接文本框（一行一条，`out=` / `checksum=` 选项行；默认收起约 3 行，标签行右侧可展开，批量输入自动展开）、打开 .torrent（浏览器选文件 → blob 上传）、导入 TXT（浏览器端读取）；
+// - 固定高度的多行链接框（一行一条，支持 `out=` / `checksum=` 选项行）、打开 .torrent（浏览器选文件 → blob 上传）、导入 TXT 文件；
 // - 保存目录 + 服务端目录选择器；文件名、线程数各占一行；「高级」折叠区（HTTP 认证 / 代理 / UA / Cookie / 校验 / 请求头 / 忽略 TLS）；
 // - 底栏：取消、「稍后下载」分体按钮（队列菜单）、主按钮「开始下载」分体按钮（队列菜单）；
 // - 单条 http(s) 链接先 `daemon.group.resolvePreview` 探测插件多文件清单，命中则进入清单选择建任务组；
 // - 外部捕获（`agent.capture.*`）作为链接行并入表单，提交时经 `agent.capture.resolve` 确认，关闭时未确认的一并忽略。
 
-import { ChevronDown, ChevronRight, FileText, FolderOpen, Plus, Sprout, X } from 'lucide-react'
+import { ChevronDown, ChevronRight, FileText, FolderOpen, Plus, Sprout, TriangleAlert, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import { useT } from '../../../i18n'
-import { CUSTOM_CATEGORIES_PREF_KEY, LATER_QUEUE_ID, MAIN_QUEUE_ID, METHOD, RpcError, call, rpc, rpcStore, useAgent, useConfigValues, useConnection, useDaemon } from '../../../lib/rpc'
-import { autoFollowDir, eligibleRoute, matchedCategory, modeDir, pickableCategories, routeBaseDir, routeFollows, routeFromCategories, routeSaveDir } from '../../../lib/categoryRoute'
+import { CUSTOM_CATEGORIES_PREF_KEY, LATER_QUEUE_ID, MAIN_QUEUE_ID, METHOD, RpcError, call, rpc, rpcStore, useAgent, useConfigValues, useConnection, useDaemon, useTasksLoading } from '../../../lib/rpc'
+import { LAST_CATEGORY_MODE_PREF, autoFollowDir, categoryModeFromPreference, categoryModePreference, eligibleRoute, matchedCategory, modeDir, pickableCategories, routeBaseDir, routeFollows, routeFromCategories, routeSaveDir } from '../../../lib/categoryRoute'
 import type { CategoryPickMode } from '../../../lib/categoryRoute'
 import { categoriesFromPreference } from '../model/categories'
+import { exportTaskInfo, taskInfoHeader } from '../model/actions'
 import { cloudPresenceKnown } from '../../../lib/cloud-presence'
 import { describeUploadError } from '../../../lib/rpcErrorText'
 import { ThreadsRiskCallout } from '../../../lib/ThreadsRiskCallout'
 import type { AgentSnapshot, CloudDevice, JsonValue, LinkDeviceInfo, PendingCaptureDto, QueueDto, ResolvePreviewResponse } from '../../../lib/rpc'
+import { UserAgentPresetControl } from '../../userAgent/UserAgentPresetControl'
 import { Button, Dialog, DialogFooter, FieldError, FieldHint, FieldLabel, Form, FormField, FormRow, Icon, Input, InputWithAction, OptionGroup, OptionRow, Select, Spinner, Switch, Textarea, toast } from '../../../ui'
 import type { MenuEntry } from '../../../ui'
 import { FsPickerDialog } from './FsPickerDialog'
 import { ManifestSelectDialog } from './ManifestSelectDialog'
 import type { ManifestBaseOptions } from './ManifestSelectDialog'
-import { DEFAULT_HASH_ALGORITHM, HASH_ALGORITHMS, MAX_THREADS, PROXY_CHOICES, THREAD_PRESETS, UA_PRESET_CUSTOM, UA_PRESET_DEFAULT, UA_PRESET_KEYS } from './model'
-import type { DraftOptions, ProxyChoice, ThreadChoice, UrlEntry } from './model'
-import { appendEntries, buildBatch, buildRequests, captureEntry, checksumSpec, customSegments, detectUaPreset, entryToText, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseInput, proxyWire, threadChoiceFromSegments, uaPresetValue } from './model'
-import { applyHints, emptyHints, emptyTracking, hintsEqual } from './aria2c'
+import { DEFAULT_HASH_ALGORITHM, HASH_ALGORITHMS, MAX_THREADS, PROXY_CHOICES, THREAD_PRESETS } from './model'
+import type { DraftOptions, ProxyChoice, ThreadChoice, UrlDraft, UrlEntry } from './model'
+import { appendLiteralEntries, batchExportRow, buildBatch, buildRequests, captureEntry, capturedReferrer, checksumSpec, customSegments, entryToText, isHttpUrl, isMagnetUrl, manualProxyUrl, parseEntries, parseManualInput, proxyWire, threadChoiceFromSegments } from './model'
+import { applyHints, emptyHints, emptyTracking, hintsEqual, planFieldFill } from './aria2c'
 import type { FillTracking, RequestHints } from './aria2c'
 import { IMPORT_CHUNK_SIZE, importNotice, runImport } from './importRunner'
 import type { ImportProgress } from './importRunner'
 import { SplitButton } from './SplitButton'
-import { capturesShown, closeNewDownload, openSeedLocal } from './store'
+import { capturesShown, closeNewDownload, openNewDownload, openSeedLocal } from './store'
 import type { NewDownloadSession } from './store'
 import { isTorrentFile, submitTorrentFiles } from './torrents'
 import { SaveDirCombo } from './SaveDirCombo'
@@ -47,17 +49,16 @@ import {
   saveDirChoices,
 } from '../../../lib/saveDirHistory'
 import { accountErrorKey } from '../../settings/sections/account/errorText'
-import { buildRemoteTargets, checkRemoteSaveDir, dispatchRoute, LOCAL_TARGET, linkDispatchParams, pathExample, remoteDispatchParams, resolveTargetValue, summarizeDispatch } from './target'
+import { buildRemoteTargets, checkRemoteSaveDir, dispatchRoute, dispatchSequentially, LOCAL_TARGET, linkDispatchParams, pathExample, remoteDispatchParams, resolveTargetValue } from './target'
 import type { RemoteTarget } from './target'
 import { queueLabel } from './utils'
 
 /** resolvePreview 探测超时（对齐桌面端 90s）：超时 / 异常 / 空清单 / error 均静默回退直接建任务。 */
 const RESOLVE_PREVIEW_TIMEOUT_MS = 90_000
 const SITE_AUTH_LOOKUP_DEBOUNCE_MS = 250
+const DUPLICATE_FILE_CHECK_DEBOUNCE_MS = 250
 /** 失败原因最多渲染的行数（超出的只显示计数，避免上万行 DOM）。 */
 const MAX_FAILURE_ROWS = 50
-/** 链接输入框随内容自增高的上限（行）；超出后框内滚动。与 GPUI `URLS_MAX_ROWS` 一致。 */
-const URLS_MAX_ROWS = 10
 
 const EMPTY_CAPTURES: readonly PendingCaptureDto[] = []
 const EMPTY_QUEUES: readonly QueueDto[] = []
@@ -116,7 +117,10 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const categoryHistoryValue = useAgent((snapshot) => snapshot.preferences.values[CATEGORY_SAVE_DIR_HISTORY_PREF], undefined)
   const categoryHistory = useMemo(() => readCategorySaveDirHistory(categoryHistoryValue), [categoryHistoryValue])
 
-  const [text, setText] = useState(() => session.initialUrls.join('\n'))
+  const [{ text, literalUrls }, setUrlDraft] = useState<UrlDraft>(() => ({
+    text: session.initialUrls.join('\n'),
+    literalUrls: new Set(session.initialUrls),
+  }))
   const [captures, setCaptures] = useState<PendingCaptureDto[]>([])
   const [saveDir, setSaveDir] = useState(context.saveDir)
   const [threads, setThreads] = useState<ThreadChoice>(() => threadChoiceFromSegments(context.segments))
@@ -129,9 +133,10 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const [proxyChoice, setProxyChoice] = useState<ProxyChoice>('follow')
   const [customProxy, setCustomProxy] = useState('')
   const [ignoreTls, setIgnoreTls] = useState(false)
-  const [uaPreset, setUaPreset] = useState(UA_PRESET_DEFAULT)
+  
   const [userAgent, setUserAgent] = useState('')
   const [cookie, setCookie] = useState('')
+  const [referrer, setReferrer] = useState('')
   const [hashAlgorithm, setHashAlgorithm] = useState(DEFAULT_HASH_ALGORITHM)
   const [checksum, setChecksum] = useState('')
   const [headers, setHeaders] = useState<HeaderRow[]>([])
@@ -143,6 +148,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const [progress, setProgress] = useState<ImportProgress | null>(null)
   const [cancelling, setCancelling] = useState(false)
   const importAbort = useRef<AbortController | null>(null)
+  const remoteAbort = useRef<AbortController | null>(null)
   const [manifest, setManifest] = useState<{ preview: ResolvePreviewResponse; sourceUrl: string; base: ManifestBaseOptions } | null>(null)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [busyFiles, setBusyFiles] = useState(false)
@@ -150,7 +156,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const txtInput = useRef<HTMLInputElement>(null)
   const resolveToken = useRef(0)
 
-  const parsed = useMemo(() => parseInput(text, false), [text])
+  const parsed = useMemo(() => parseManualInput(text, literalUrls), [text, literalUrls])
   const entries = parsed.entries
 
   // aria2c 命令带出的 Cookie / UA / 请求头回填到高级字段（规则同桌面端，见 `aria2c.ts`）：
@@ -166,27 +172,97 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     })
     fillTracking.current = result.tracking
     if (result.cookie !== cookie) setCookie(result.cookie)
-    if (result.userAgent !== userAgent) {
-      setUserAgent(result.userAgent)
-      setUaPreset(detectUaPreset(result.userAgent))
-    }
+    if (result.userAgent !== userAgent) setUserAgent(result.userAgent)
     if (result.rows.length !== headers.length || result.rows.some((row, index) => row !== headers[index])) setHeaders(result.rows)
     if (result.filled) setAdvancedOpen(true)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在命令头部信息变化时回填，表单当前值取渲染时快照
   }, [parsed.hints])
+
+  // 「来源页」框只有这一份回填记录（`planFieldFill`）：aria2c 命令带 `--referer` / `Referer` 头时用命令的值，
+  // 否则单条外部捕获取捕获的来源页；两者都没有时清掉带入值（批量各捕获由 agent 沿用自己的来源页）。
+  // 带入的值在折叠的「高级」里，展开让用户看得到发出去的内容。
+  const referrerHint = parsed.hints.referrer || capturedReferrer(entries, captures)
+  const lastReferrerHint = useRef('')
+  const referrerFilled = useRef<string | null>(null)
+  useEffect(() => {
+    if (referrerHint === lastReferrerHint.current) return
+    lastReferrerHint.current = referrerHint
+    const plan = planFieldFill(referrer, referrerFilled.current, referrerHint)
+    if (plan.kind === 'forget') {
+      referrerFilled.current = null
+    } else if (plan.kind === 'set') {
+      setReferrer(plan.value)
+      referrerFilled.current = plan.value
+      setAdvancedOpen(true)
+    } else if (plan.kind === 'clear') {
+      setReferrer('')
+      referrerFilled.current = null
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在捕获来源页变化时处理，表单当前值取渲染时快照
+  }, [referrerHint])
   const count = entries.length
   const batch = count > 1
   const allMagnet = count > 0 && entries.every((entry) => isMagnetUrl(entry.url))
   const busy = phase !== 'idle' || busyFiles
   const remoteDirCheck = target ? checkRemoteSaveDir(remoteSaveDir, target.pathStyle) : 'ok'
-  const canSubmit = !busy && count > 0 && (target ? remoteDirCheck === 'ok' : saveDir.trim() !== '')
+  const canSubmit = !busy && !parsed.rangeLimitExceeded && count > 0 && (target ? remoteDirCheck === 'ok' : saveDir.trim() !== '')
+
+  // Task matches take precedence, using the complete host table rather than the visible download rows.
+  const tasksLoading = useTasksLoading()
+  const duplicateUrl = localReady && !target && !tasksLoading ? entries[0]?.url : undefined
+  const duplicateTaskName = useDaemon((daemon) => {
+    if (duplicateUrl === undefined) return null
+    const task = daemon.tasks.find((item) => item.url === duplicateUrl || item.originUrl === duplicateUrl)
+    return task ? task.fileName || duplicateUrl : null
+  }, null)
+  const defaultDownloadDir = config.default_save_dir
+  const duplicateFileName = (count === 1 ? rename.trim() : '') || entries[0]?.fileName.trim() ||
+    captures.find((capture) => capture.url === duplicateUrl)?.fileName.trim() || ''
+  const fileCheck = useMemo(
+    () => duplicateUrl && duplicateTaskName === null && (duplicateFileName !== '' || (count === 1 && isHttpUrl(duplicateUrl)))
+      ? { url: duplicateUrl, fileName: duplicateFileName, defaultDownloadDir }
+      : null,
+    [duplicateUrl, duplicateTaskName, duplicateFileName, defaultDownloadDir, count],
+  )
+  const [fileMatch, setFileMatch] = useState<{ check: NonNullable<typeof fileCheck>; name: string } | null>(null)
+  useEffect(() => {
+    if (fileCheck === null) return
+    let cancelled = false
+    const check = async () => {
+      let name = fileCheck.fileName
+      if (name === '') {
+        const probe = await rpc.daemon.link.probe({ url: fileCheck.url })
+        if (cancelled || probe.verdict !== 'resource') return
+        name = probe.fileName
+      }
+      if (name !== '' && await rpc.daemon.fs.defaultFileExists({ fileName: name }) && !cancelled) {
+        setFileMatch({ check: fileCheck, name })
+      }
+    }
+    const timer = setTimeout(() => {
+      void check().catch(() => undefined)
+    }, DUPLICATE_FILE_CHECK_DEBOUNCE_MS)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [fileCheck])
+  const duplicateHint = duplicateTaskName !== null
+    ? t('newDownloadDuplicateLink', { name: duplicateTaskName })
+    : fileMatch && fileMatch.check === fileCheck
+      ? t('newDownloadDefaultFileExists', { name: fileMatch.name })
+      : null
 
   // ── 分类下拉：Auto 模式下目录框跟随识别出的文件名（规则见 `lib/categoryRoute.ts`）──
   const categoriesPref = useAgent((snapshot) => snapshot.preferences.values[CUSTOM_CATEGORIES_PREF_KEY], undefined)
   const categories = useMemo(() => categoriesFromPreference(categoriesPref), [categoriesPref])
-  const categoryRoute = useMemo(() => routeFromCategories(categories), [categories])
   const categoryOptions = useMemo(() => pickableCategories(categories), [categories])
-  const [categoryMode, setCategoryMode] = useState<CategoryPickMode>({ kind: 'auto' })
+  const categoryRoute = useMemo(() => routeFromCategories(categories), [categories])
+  const lastCategoryMode = useAgent((snapshot) => snapshot.preferences.values[LAST_CATEGORY_MODE_PREF], undefined)
+  const [categoryMode, setCategoryMode] = useState<CategoryPickMode>(() =>
+    categoryModeFromPreference(lastCategoryMode, categoriesFromPreference(rpcStore.peek().snapshot?.preferences.values[CUSTOM_CATEGORIES_PREF_KEY])),
+  )
+  const categoryModeInitialized = useRef(false)
   /** 程序最近一次写入目录框的值（自动跟随 / 切换模式 / 捕获预填）；目录框与之不等即视为用户手改。 */
   const lastWrittenDir = useRef<string | null>(null)
   /** 用户直接编辑/浏览选择后明确优先于自动路由，包括目录恰为默认或分类目录。 */
@@ -194,6 +270,20 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const categoryShown = !target
   const predictedName = rename.trim() !== '' ? rename.trim() : (entries[0]?.fileName ?? '')
   const predictedUrl = entries[0]?.url ?? ''
+  useEffect(() => {
+    if (!categoryShown || categoryModeInitialized.current) return
+    categoryModeInitialized.current = true
+    if (categoryMode.kind === 'category' || categoryMode.kind === 'none') {
+      const validMode = categoryMode.kind === 'category' && !categoryOptions.some((category) => category.id === categoryMode.id)
+        ? { kind: 'auto' as const }
+        : categoryMode
+      setCategoryMode(validMode)
+      const next = modeDir(validMode, categoryOptions, context.saveDir, predictedDir)
+      lastWrittenDir.current = next
+      if (validMode.kind === 'category' || validMode.kind === 'none') setSaveDir(next)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- restoration only runs once when local picker becomes visible
+  }, [categoryShown])
   const predictedDir = categoryRoute ? routeSaveDir(categoryRoute, predictedName, predictedUrl) : null
   useEffect(() => {
     if (!categoryShown || categoryMode.kind !== 'auto') return
@@ -203,6 +293,14 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     if (next !== saveDir) setSaveDir(next)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在预测输入 / 模式变化时跟随，目录框当前值取渲染时快照
   }, [categoryShown, categoryMode.kind, predictedDir])
+  useEffect(() => {
+    if (categoryMode.kind !== 'category' || categoryOptions.some((category) => category.id === categoryMode.id)) return
+    setCategoryMode({ kind: 'auto' })
+    saveDirManuallyChosen.current = false
+    const next = modeDir({ kind: 'auto' }, categoryOptions, context.saveDir, predictedDir)
+    lastWrittenDir.current = next
+    setSaveDir(next)
+  }, [categoryMode, categoryOptions, context.saveDir, predictedDir])
   const pickCategory = (mode: CategoryPickMode) => {
     saveDirManuallyChosen.current = false
     setCategoryMode(mode)
@@ -219,6 +317,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const capturesRef = useRef<PendingCaptureDto[]>([])
   capturesRef.current = captures
   const injectionsDone = useRef(0)
+  const pendingTorrentInjections = useRef<File[][]>([])
   const textRef = useRef(text)
   textRef.current = text
 
@@ -237,7 +336,15 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
           setSaveDir(dir)
         }
       }
-      setText(appendEntries(current, fresh.map((capture) => captureEntry(capture.url, capture.fileName))))
+      setUrlDraft((current) => {
+        const draft = appendLiteralEntries(current, fresh.map((capture) => captureEntry(capture.url, capture.fileName)))
+        // An existing URL line can also be used to confirm this newly arrived capture.
+        const literalUrls = new Set(draft.literalUrls)
+        for (const capture of fresh) {
+          if (capture.url.includes('[')) literalUrls.add(capture.url)
+        }
+        return { ...draft, literalUrls }
+      })
       setCaptures((prev) => [...prev, ...fresh])
     }
     // 只保留 agent 仍在等待确认的捕获（其余已在别处处理 / agent 重启丢失）；对应链接行保留为普通链接。
@@ -257,23 +364,32 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     [],
   )
 
+  useEffect(() => () => {
+    const active = remoteAbort.current
+    remoteAbort.current = null
+    active?.abort()
+  }, [])
+
   // ── 会话期间追加的链接 / 种子 ──
   useEffect(() => {
     for (const injection of session.injections) {
       if (injection.id <= injectionsDone.current) continue
       injectionsDone.current = injection.id
       if (injection.urls.length > 0) {
-        setText((current) => {
-          const existing = new Set(current.split('\n').map((line) => line.trim()))
-          const add = injection.urls.filter((url) => !existing.has(url))
-          return add.length === 0 ? current : `${current.replace(/\s+$/, '')}${current.trim() === '' ? '' : '\n'}${add.join('\n')}`
-        })
+        setUrlDraft((current) => appendLiteralEntries(current, injection.urls.map((url) => ({ url, fileName: '', checksum: '' }))))
       }
       if (injection.torrentFiles.length > 0) {
-        void submitTorrentFiles(injection.torrentFiles, { saveDir: saveDir.trim(), queueId: context.queueId })
+        if (parsed.rangeLimitExceeded) toast.key('urlRangeLimit', 'error')
+        pendingTorrentInjections.current.push(injection.torrentFiles)
       }
     }
-  }, [session.injections, saveDir, context.queueId])
+    if (parsed.rangeLimitExceeded || target !== null || busy) return
+    const pending = pendingTorrentInjections.current
+    pendingTorrentInjections.current = []
+    for (const files of pending) {
+      void submitTorrentFiles(files, { saveDir: saveDir.trim(), queueId: context.queueId })
+    }
+  }, [session.injections, saveDir, context.queueId, parsed.rangeLimitExceeded, target, busy])
 
   // ── 站点凭据自动回填 ──
   const authDirty = useRef(false)
@@ -325,15 +441,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     setThreads(next)
   }
 
-  const changeUaPreset = (key: string) => {
-    setUaPreset(key)
-    if (key !== UA_PRESET_CUSTOM) setUserAgent(uaPresetValue(key))
-  }
-
-  const editUserAgent = (value: string) => {
-    setUserAgent(value)
-    setUaPreset(detectUaPreset(value))
-  }
+  const editUserAgent = (value: string) => setUserAgent(value)
 
   const segments = threads === 'auto' ? 0 : threads === 'custom' ? customSegments(customThreads) : Math.min(Number(threads), MAX_THREADS)
 
@@ -361,6 +469,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     saveDir: saveDir.trim(),
     segments,
     cookies: cookie.trim(),
+    referrer: referrer.trim(),
     proxyUrl: proxyWire(proxyChoice, manualProxy, customProxy),
     userAgent: userAgent.trim(),
     queueId: queueOverride ?? (later ? LATER_QUEUE_ID : context.queueId),
@@ -391,34 +500,63 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     void rpc.agent.preferences.patch({ values, sync: false }).catch(() => undefined)
   }
 
+  /** 本机提交未被取消后记录分类模式（与 GPUI `run_submission` 同时机）；取消表单 / 下发到其它设备不记。 */
+  const rememberCategoryMode = () => {
+    void rpc.agent.preferences.patch({ values: { [LAST_CATEGORY_MODE_PREF]: categoryModePreference(categoryMode) }, sync: false }).catch(() => undefined)
+  }
+
+  // Retry entries are already resolved: a command or captured URL with brackets must stay literal.
+  const retryEntries = (retained: readonly UrlEntry[]) => {
+    if (batch) {
+      // A batch shrinking to one failed entry must not revive unused single-file overrides.
+      setRename('')
+      setChecksum('')
+    }
+    setUrlDraft({
+      text: retained.map(entryToText).join('\n'),
+      literalUrls: new Set(retained.map((entry) => entry.url)),
+    })
+  }
+
   /** 逐条下发到云账号设备 / 已配对设备；成功的从文本框移除，失败的保留并逐条显示原因。 */
   const submitRemote = async (remote: RemoteTarget) => {
+    setNotice(null)
+    setFailureOverflow(0)
     setFailures([])
     setPhase('submitting')
     const renamed = entries.length === 1 ? rename.trim() : ''
     const route = dispatchRoute(remote)
-    const results = await Promise.allSettled(
-      entries.map((entry) => {
-        const input = { url: entry.url, fileName: renamed !== '' ? renamed : entry.fileName }
-        return route.via === 'cloud'
-          ? rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
-          : rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir))
-      }),
-    )
-    const summary = summarizeDispatch(results)
-    if (summary.failed === 0) {
+    const controller = new AbortController()
+    remoteAbort.current = controller
+    setCancelling(false)
+    setProgress({ total: entries.length, done: 0, failed: 0, retry: null })
+    const summary = await dispatchSequentially(entries, (entry) => {
+      const input = { url: entry.url, fileName: renamed !== '' ? renamed : entry.fileName }
+      return route.via === 'cloud'
+        ? rpc.agent.remote.dispatch(remoteDispatchParams(remote.id, input, remoteSaveDir))
+        : rpc.agent.link.dispatch(linkDispatchParams(route.fingerprint, input, remoteSaveDir))
+    }, controller.signal, (done, failed) => {
+      if (remoteAbort.current === controller) setProgress({ total: entries.length, done, failed, retry: null })
+    })
+    if (remoteAbort.current !== controller) return
+    remoteAbort.current = null
+    setProgress(null)
+    if (summary.unsent.length > 0) {
+      setNotice(t('importCancelled', { added: summary.ok.toLocaleString(), total: entries.length.toLocaleString() }))
+    }
+    if (summary.failed.length === 0 && summary.unsent.length === 0) {
       if (route.via === 'link') toast.key('linkDispatchedToDevice', 'success', { device: remote.name })
       else toast.key(remote.online === false ? 'downloadToDispatchedOffline' : 'downloadToDispatched', 'success', { count: summary.ok, device: remote.name })
       closeNewDownload()
       return
     }
-    const failed: { entry: UrlEntry; key: string }[] = []
-    results.forEach((result, index) => {
-      if (result.status === 'rejected') failed.push({ entry: entries[index], key: accountErrorKey(result.reason) })
-    })
-    if (summary.ok > 0) toast.key('downloadToPartial', 'warning', { ok: summary.ok, failed: summary.failed, device: remote.name })
-    setText(failed.map((item) => entryToText(item.entry)).join('\n'))
-    setFailures(failed.map((item) => ({ url: item.entry.url, message: t(item.key) })))
+    const failed = summary.failed.map(({ item, reason }) => ({ entry: item, key: accountErrorKey(reason) }))
+    if (summary.unsent.length === 0 && summary.ok > 0) {
+      toast.key('downloadToPartial', 'warning', { ok: summary.ok, failed: failed.length, device: remote.name })
+    }
+    retryEntries([...failed.map((item) => item.entry), ...summary.unsent])
+    setFailures(failed.slice(0, MAX_FAILURE_ROWS).map((item) => ({ url: item.entry.url, message: t(item.key) })))
+    setFailureOverflow(Math.max(0, failed.length - MAX_FAILURE_ROWS))
     setPhase('idle')
   }
 
@@ -445,6 +583,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
           {
             url: single.url,
             cookies: options.cookies || undefined,
+            referrer: options.referrer || undefined,
             userAgent: options.userAgent || undefined,
             extraHeaders: Object.keys(options.headers).length > 0 ? options.headers : undefined,
           },
@@ -464,6 +603,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               queueId: later ? context.queueId : options.queueId,
               segments: options.segments,
               cookies: options.cookies,
+              referrer: options.referrer,
               userAgent: options.userAgent,
               proxyUrl: options.proxyUrl,
               headers: options.headers,
@@ -510,6 +650,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     }
 
     let noticeText: string | null = null
+    let cancelled = false
     if (plain.length > 0) {
       const batch = buildBatch(
         plain.map((index) => entries[index]),
@@ -549,6 +690,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
       const total = summary.total.toLocaleString()
       const reason = summary.error ? describeUploadError(new RpcError({ code: -32000, message: '', data: summary.error }), t) : null
       if (summary.kind === 'cancelled') {
+        cancelled = true
         const head = t('importCancelled', { added, total })
         noticeText = reason ? `${head}: ${reason}` : head
         if (retained.length === 0) toast.key('importCancelled', 'success', { added, total })
@@ -559,6 +701,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         noticeText = reason
       }
     }
+    if (!cancelled) rememberCategoryMode()
 
     if (retained.length === 0) {
       closeNewDownload()
@@ -566,7 +709,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     }
     // 保留未成功的行（含选项行），成功的从文本框移除；失败原因只渲染前若干条。
     retained.sort((a, b) => a.index - b.index)
-    setText(retained.map((item) => entryToText(entries[item.index])).join('\n'))
+    retryEntries(retained.map((item) => entries[item.index]))
     const withReason = retained.filter((item) => item.error !== null)
     setFailures(withReason.slice(0, MAX_FAILURE_ROWS).map((item) => ({ url: entries[item.index].url, message: describeUploadError(item.error, t) })))
     setFailureOverflow(Math.max(0, withReason.length - MAX_FAILURE_ROWS))
@@ -577,11 +720,14 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
   const pickTorrents = async (event: ChangeEvent<HTMLInputElement>) => {
     const files = [...(event.target.files ?? [])].filter(isTorrentFile)
     event.target.value = ''
-    if (files.length === 0) return
+    if (files.length === 0 || parsed.rangeLimitExceeded) return
     setBusyFiles(true)
     try {
       const created = await submitTorrentFiles(files, { saveDir: saveDir.trim(), queueId: context.queueId })
-      if (created > 0) closeNewDownload()
+      if (created > 0) {
+        rememberCategoryMode()
+        closeNewDownload()
+      }
     } catch (error) {
       toast.error(describeUploadError(error, t))
     } finally {
@@ -608,7 +754,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         toast.key('importTxtNoUrls', 'warning')
         return
       }
-      setText((current) => appendEntries(current, imported))
+      setUrlDraft((current) => appendLiteralEntries(current, imported))
       toast.key('importTxtFound', 'success', { count: imported.length })
     } finally {
       setBusyFiles(false)
@@ -643,29 +789,15 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
     { value: 'custom' as ThreadChoice, label: t('customThreads') },
   ]
 
-  const uaLabel = (key: string): string => {
-    switch (key) {
-      case 'chrome':
-        return t('userAgentPresetChrome')
-      case 'firefox':
-        return t('userAgentPresetFirefox')
-      case 'edge':
-        return t('userAgentPresetEdge')
-      case 'safari':
-        return t('userAgentPresetSafari')
-      case UA_PRESET_CUSTOM:
-        return t('userAgentPresetCustom')
-      default:
-        return t('queueUaInheritGlobal')
-    }
-  }
+
 
   const showAuth = !batch && !allMagnet
   const startLabel = count > 1 ? t('startBatchDownload', { count }) : t('startDownload')
 
   const cancelImport = () => {
     setCancelling(true)
-    importAbort.current?.abort()
+    const active = remoteAbort.current ?? importAbort.current
+    active?.abort()
   }
   const progressLabel = !progress
     ? ''
@@ -682,6 +814,22 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
         onOpenChange={(open) => !open && !busy && closeNewDownload()}
         size="lg"
         modalLocked={phase === 'submitting'}
+        onDropFiles={(files) => {
+          const torrentFiles = files.filter(isTorrentFile)
+          if (torrentFiles.length > 0) {
+            if (busy) {
+              toast.key('torrentDropBusy', 'warning')
+              return
+            }
+            if (target !== null) {
+              toast.key('downloadToTorrentLocalOnly', 'warning')
+              return
+            }
+            openNewDownload({ torrentFiles })
+          } else if (files.length > 0) {
+            toast.info(t('unsupportedTorrentDropHint'))
+          }
+        }}
         title={t('newDownload')}
         description={t('batchDownloadDesc')}
         footer={
@@ -721,6 +869,11 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
             </div>
           ) : (
             <DialogFooter className="flex-wrap">
+              {batch ? (
+                <Button variant="outline" disabled={busy} onClick={() => exportTaskInfo(entries.map(batchExportRow), taskInfoHeader(t))}>
+                  {t('exportTaskInfoTxt')}
+                </Button>
+              ) : null}
               <Button variant="outline" className="mobile:hidden" disabled={phase === 'submitting'} onClick={closeNewDownload}>
                 {t('cancel')}
               </Button>
@@ -762,21 +915,48 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
             </div>
             <Textarea
               id="new-download-urls"
-              maxAutoRows={URLS_MAX_ROWS}
+              rows={3}
               value={text}
+              readOnly={phase === 'submitting'}
               spellCheck={false}
               autoFocus
               placeholder={t('newDownloadUrlPlaceholder')}
-              onChange={(event) => setText(event.target.value)}
+              onChange={(event) => {
+                const value = event.target.value
+                setUrlDraft((current) => {
+                  if (current.literalUrls.size === 0) return { ...current, text: value }
+                  const present = new Set(parseEntries(value, false).map((item) => item.url))
+                  return { text: value, literalUrls: new Set([...current.literalUrls].filter((url) => present.has(url))) }
+                })
+              }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
                   event.preventDefault()
                   void submit(false)
                 }
               }}
-              className="font-mono text-xs"
+              className="resize-none overflow-y-auto font-mono text-xs"
             />
-            {text.trim() !== '' && count === 0 ? <FieldError>{t('newDownloadNoValidUrl')}</FieldError> : null}
+            <FieldHint>{t('urlRangeHint')}</FieldHint>
+            {parsed.rangePreview ? (
+              <FieldHint className="min-w-0 font-mono">
+                <div className="truncate whitespace-pre" title={parsed.rangePreview.first}>{parsed.rangePreview.first}</div>
+                {parsed.rangePreview.first !== parsed.rangePreview.last ? (
+                  <>
+                    <div aria-hidden="true">…</div>
+                    <div className="truncate whitespace-pre" title={parsed.rangePreview.last}>{parsed.rangePreview.last}</div>
+                  </>
+                ) : null}
+              </FieldHint>
+            ) : null}
+            {parsed.rangeLimitExceeded ? <FieldError>{t('urlRangeLimit')}</FieldError> : null}
+            {!parsed.rangeLimitExceeded && text.trim() !== '' && count === 0 ? <FieldError>{t('newDownloadNoValidUrl')}</FieldError> : null}
+            {duplicateHint ? (
+              <div role="status" className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/8 px-3 py-2 text-sm text-warning">
+                <Icon icon={TriangleAlert} size="md" className="shrink-0" />
+                <span className="min-w-0 whitespace-pre-wrap break-all">{duplicateHint}</span>
+              </div>
+            ) : null}
             {captures.length > 0 ? <FieldHint>{t('newDownloadCaptureContextHint')}</FieldHint> : null}
             {notice ? <FieldError className="break-all">{notice}</FieldError> : null}
             {failures.map((failure, index) => (
@@ -786,7 +966,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
             ))}
             {failureOverflow > 0 ? <FieldHint>… +{failureOverflow.toLocaleString()}</FieldHint> : null}
             <div className="flex flex-wrap gap-2">
-              <Button variant="ghost" icon={FolderOpen} disabled={busy || target !== null} onClick={() => torrentInput.current?.click()}>
+              <Button variant="ghost" icon={FolderOpen} disabled={busy || parsed.rangeLimitExceeded || target !== null} onClick={() => torrentInput.current?.click()}>
                 {t('openTorrentFile')}
               </Button>
               <Button
@@ -864,7 +1044,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
               <InputWithAction
                 input={
                   <div className="flex flex-wrap items-center gap-2">
-                    {categoryOptions.length > 0 ? <CategoryPicker mode={categoryMode} options={categoryOptions} predicted={predictedDir} onChange={pickCategory} /> : null}
+                    <CategoryPicker mode={categoryMode} options={categoryOptions} predicted={predictedDir} onChange={pickCategory} />
                     <div className="min-w-[14rem] flex-1">
                       <SaveDirCombo
                         id="new-download-save-dir"
@@ -975,16 +1155,15 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
                 </FormField>
 
                 <FormField label={t('userAgent')} hint={t('userAgentTaskPlaceholder')}>
-                  <div className="flex flex-col gap-2 min-[560px]:flex-row">
-                    <div className="min-[560px]:w-[140px] min-[560px]:shrink-0">
-                      <Select value={uaPreset} options={UA_PRESET_KEYS.map((key) => ({ value: key, label: uaLabel(key) }))} aria-label={t('userAgent')} onValueChange={changeUaPreset} />
-                    </div>
-                    <Input value={userAgent} placeholder={t('userAgentTaskPlaceholder')} spellCheck={false} aria-label={t('userAgent')} onChange={(event) => editUserAgent(event.target.value)} />
-                  </div>
+                  <UserAgentPresetControl value={userAgent} onChange={editUserAgent} />
                 </FormField>
 
                 <FormField label={t('taskCookie')} htmlFor="new-download-cookie" hint={t('taskCookieDesc')}>
                   <Textarea id="new-download-cookie" rows={3} value={cookie} spellCheck={false} placeholder={t('taskCookiePlaceholder')} onChange={(event) => setCookie(event.target.value)} />
+                </FormField>
+
+                <FormField label={t('taskReferrer')} htmlFor="new-download-referrer" hint={t('taskReferrerDesc')}>
+                  <Input id="new-download-referrer" value={referrer} placeholder={t('taskReferrerPlaceholder')} spellCheck={false} onChange={(event) => setReferrer(event.target.value)} />
                 </FormField>
 
                 <FormField label={t('taskChecksum')} hint={t('taskChecksumDesc')}>
@@ -1058,6 +1237,7 @@ export function NewDownloadDialog({ session }: { session: NewDownloadSession }) 
           onCancel={() => setManifest(null)}
           onCreated={() => {
             rememberSaveDir(manifest.base.saveDir)
+            rememberCategoryMode()
             closeNewDownload()
           }}
         />

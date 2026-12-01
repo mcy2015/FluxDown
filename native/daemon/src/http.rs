@@ -29,6 +29,8 @@ use crate::rpc::{DaemonAuth, MAX_SLOW_CALLS, RpcSession, SessionReply, SlowCalls
 use crate::service::DaemonService;
 
 const REQUEST_BODY_LIMIT: usize = 4 * 1024 * 1024;
+/// 插件包 blob 上限：与插件包体积上限（引擎 `MAX_FXPLUG_BYTES` / FluxCloud 私有包上限）一致。
+const PLUGIN_BLOB_LIMIT: usize = 10 * 1024 * 1024;
 /// WebSocket 单条消息上限：握手前任何对端都能发帧，不能沿用库默认的 64 MiB。
 const WS_MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
 /// 握手帧只有几百字节；认证前超过该长度的帧直接断开。
@@ -69,8 +71,12 @@ pub async fn serve(
         .route("/rpc", get(rpc_upgrade))
         .route("/files/tasks/{task_id}", get(download_task_file))
         .route("/blobs/torrents", post(upload_torrent))
-        .route("/blobs/plugins", post(upload_plugin))
+        .route(
+            "/blobs/plugins",
+            post(upload_plugin).layer(axum::extract::DefaultBodyLimit::max(PLUGIN_BLOB_LIMIT)),
+        )
         .route("/exports/{export_id}", get(download_export))
+        .route("/plugin-images/{session}/{id}", get(download_plugin_image))
         .layer(axum::extract::DefaultBodyLimit::max(REQUEST_BODY_LIMIT))
         .with_state(state);
     axum::serve(listener, app)
@@ -86,14 +92,32 @@ pub async fn load_or_create_token(
     let path = override_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| data_dir.join("daemon.token"));
-    if let Ok(existing) = tokio::fs::read_to_string(&path).await {
-        let token = existing.trim();
-        if !token.is_empty() {
-            // 便携模式下旧版本创建的 token 可能仍继承宽松 ACL，每次启动重新收紧。
+    match tokio::fs::read_to_string(&path).await {
+        Ok(existing) if !existing.trim().is_empty() => {
+            // 安装版旧 token 可能仍是宽松或仅授权单一 SID 的 ACL，每次启动按当前授权重新收紧
+            // （便携目录内为空操作）。
             if let Err(error) = set_private_file_permissions(&path).await {
                 tracing::warn!(error = %error, "failed to restrict daemon token permissions");
             }
-            return Ok(token.to_owned());
+            return Ok(existing.trim().to_owned());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        // 读不了（ACL 只授权给重装前的旧账户 SID、内容不是 UTF-8）：删掉后重建，agent 每次连接
+        // 前重读 token。删不掉时带上原因失败，不让 rename 报一个看不出缘由的拒绝访问。
+        Err(error) => {
+            tracing::warn!(path = %path.display(), error = %error, "daemon token is unreadable; replacing it");
+            if let Err(remove) = tokio::fs::remove_file(&path).await
+                && remove.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(std::io::Error::new(
+                    remove.kind(),
+                    format!(
+                        "daemon token {} is unreadable ({error}) and cannot be replaced: {remove}",
+                        path.display()
+                    ),
+                ));
+            }
         }
     }
     let parent = path.parent().unwrap_or(data_dir);
@@ -147,24 +171,32 @@ async fn upload_torrent(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    upload_blob(&state, &headers, BlobKind::Torrent, body).await
+    upload_blob(
+        &state,
+        &headers,
+        BlobKind::Torrent,
+        REQUEST_BODY_LIMIT,
+        body,
+    )
+    .await
 }
 
 async fn upload_plugin(State(state): State<HttpState>, headers: HeaderMap, body: Body) -> Response {
-    upload_blob(&state, &headers, BlobKind::Plugin, body).await
+    upload_blob(&state, &headers, BlobKind::Plugin, PLUGIN_BLOB_LIMIT, body).await
 }
 
-/// 先鉴权再读取请求体：未授权请求不会让 daemon 缓冲最多 4 MiB。
+/// 先鉴权再读取请求体：未授权请求不会让 daemon 缓冲最多 `limit` 字节。
 async fn upload_blob(
     state: &HttpState,
     headers: &HeaderMap,
     kind: BlobKind,
+    limit: usize,
     body: Body,
 ) -> Response {
     if !authorized(headers, &state.auth) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let body = match axum::body::to_bytes(body, REQUEST_BODY_LIMIT).await {
+    let body = match axum::body::to_bytes(body, limit).await {
         Ok(body) => body,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
@@ -221,6 +253,31 @@ async fn download_task_file(
         Ok(response) => response,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+async fn download_plugin_image(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    AxumPath((session, id)): AxumPath<(String, String)>,
+) -> Response {
+    if !authorized(&headers, &state.auth) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(bytes) = state.service.plugin_image(&session, &id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // Keep the registry's Arc alive while streaming, without copying the image.
+    let length = bytes.len();
+    (
+        [
+            (header::CONTENT_TYPE, "image/png".to_owned()),
+            (header::CONTENT_LENGTH, length.to_string()),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        ],
+        Body::from(axum::body::Bytes::from_owner(bytes)),
+    )
+        .into_response()
 }
 
 /// `attachment` 头：ASCII 回退 `filename` + RFC 5987 `filename*`（UTF-8 百分号编码），
@@ -333,7 +390,7 @@ async fn run_socket(
                         let reply = match session.accept(&text) {
                             Step::Reply(reply) => reply,
                             Step::Call(call) if call.is_slow() => {
-                                match slow.spawn(call.id(), call.run()) {
+                                match slow.spawn(call.id(), call.is_cancellable(), call.run()) {
                                     Ok(()) => continue,
                                     Err(rejection) => SessionReply::reply(*rejection),
                                 }
@@ -341,6 +398,13 @@ async fn run_socket(
                             Step::Call(call) => {
                                 ordered.as_mut().set(Some(call.run()));
                                 continue;
+                            }
+                            Step::Cancel { id, target } => {
+                                let cancelled = slow.cancel(&target);
+                                SessionReply::reply(RpcResponse::success(
+                                    id,
+                                    serde_json::json!({ "cancelled": cancelled }),
+                                ))
                             }
                         };
                         if reply.became_ready {

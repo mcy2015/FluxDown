@@ -19,13 +19,20 @@ nonisolated enum SettingsRateUnit: String, CaseIterable, Identifiable, Sendable 
         }
     }
 
-    /// 单位符号（走 i18n，便于各语言按习惯书写）。
-    var label: String {
-        switch self {
-        case .kb: L("speedUnitKbps")
-        case .mb: L("speedUnitMbps")
-        case .gb: L("speedUnitGbps")
+    /// Display unit label follows the local appearance preference; the byte multiplier stays binary.
+    func unitLabel(iec: Bool) -> String {
+        switch (self, iec) {
+        case (.kb, false): "KB/s"
+        case (.mb, false): "MB/s"
+        case (.gb, false): "GB/s"
+        case (.kb, true): "KiB/s"
+        case (.mb, true): "MiB/s"
+        case (.gb, true): "GiB/s"
         }
+    }
+
+    func label(iec: Bool) -> String {
+        unitLabel(iec: iec)
     }
 
     /// `Stepper` 步长：KB = 64，MB / GB = 1（03-settings §2.3）。
@@ -146,6 +153,8 @@ nonisolated struct SettingsItem: Identifiable, Hashable {
     var detail: String? { detailKey.map { L($0) } }
     /// 该键参与云同步（标题后显示 ☁︎）。
     var isSynced: Bool { SettingsCatalog.isSynced(key) }
+    /// 该键在云同步目录里的键（设置行云标记点击切换用）；不在目录里为空。
+    var syncKeys: [String] { SettingsCatalog.syncKeys(for: key) }
 }
 
 /// 一次渲染内的配置视图：显示值 = 乐观值 ?? 主机值 ?? 目录默认（同 Android `Form` / Web `useDaemonValue`）。
@@ -252,24 +261,24 @@ nonisolated struct SettingsDownloadContext: Equatable {
 /// 页面渲染与设置搜索共用同一份可见性判定。
 nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
     case saveDir, rememberLastSaveDir
-    case silentDownload, silentSkipSelection, useServerTime, fileExistsBehavior
+    case silentDownload, silentAutoCategory, silentSkipSelection, useServerTime, fileExistsBehavior
     case fileMissingAction, completedRecordRetention, idleFileScan, defaultQueue, dedupSameUrl
-    case defaultSegments, autoMaxConnections, cdnMulti, cdnMaxNodes, multiNic, maxConcurrent
+    case defaultSegments, autoMaxConnections, cdnCrowd, cdnMulti, cdnMaxNodes, multiNic, maxConcurrent
     case speedLimit, uploadLimit
     case autoRetryCount, autoRetryDelay, autoResumeOnStart
-    case userAgent
+    case userAgent, siteRequestHeaders
 
     var id: String { "download.\(rawValue)" }
 
     var group: SettingsDownloadSection {
         switch self {
         case .saveDir, .rememberLastSaveDir: .saveLocation
-        case .silentDownload, .silentSkipSelection, .useServerTime, .fileExistsBehavior,
+        case .silentDownload, .silentAutoCategory, .silentSkipSelection, .useServerTime, .fileExistsBehavior,
              .fileMissingAction, .completedRecordRetention, .idleFileScan, .defaultQueue, .dedupSameUrl: .behavior
-        case .defaultSegments, .autoMaxConnections, .cdnMulti, .cdnMaxNodes, .multiNic, .maxConcurrent,
+        case .defaultSegments, .autoMaxConnections, .cdnCrowd, .cdnMulti, .cdnMaxNodes, .multiNic, .maxConcurrent,
              .speedLimit, .uploadLimit: .connection
         case .autoRetryCount, .autoRetryDelay, .autoResumeOnStart: .retry
-        case .userAgent: .advanced
+        case .userAgent, .siteRequestHeaders: .advanced
         }
     }
 
@@ -279,6 +288,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .saveDir: "default_save_dir"
         case .rememberLastSaveDir: "download.remember_last_save_dir"
         case .silentDownload: "download.silent_download"
+        case .silentAutoCategory: "download.silent_auto_category"
         case .silentSkipSelection: "download.silent_skip_selection"
         case .useServerTime: "use_server_time"
         case .fileExistsBehavior: "file_exists_behavior"
@@ -289,6 +299,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .dedupSameUrl: "dedup_same_url"
         case .defaultSegments: "default_segments"
         case .autoMaxConnections: "auto_max_connections"
+        case .cdnCrowd: "cdn_crowd_enabled"
         case .cdnMulti: "cdn_multi_enabled"
         case .cdnMaxNodes: "cdn_max_nodes"
         case .multiNic: "multi_nic_enabled"
@@ -299,6 +310,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .autoRetryDelay: "auto_retry_delay_secs"
         case .autoResumeOnStart: "auto_resume_on_start"
         case .userAgent: "global_user_agent"
+        case .siteRequestHeaders: "site_request_headers"
         }
     }
 
@@ -307,6 +319,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .saveDir: "defaultSaveDir"
         case .rememberLastSaveDir: "rememberLastSaveDir"
         case .silentDownload: "silentDownload"
+        case .silentAutoCategory: "silentAutoCategory"
         case .silentSkipSelection: "silentSkipSelection"
         case .useServerTime: "useServerTime"
         case .fileExistsBehavior: "fileExistsBehavior"
@@ -317,6 +330,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .dedupSameUrl: "mobileDedupSameUrl"
         case .defaultSegments: "defaultThreads"
         case .autoMaxConnections: "autoMaxConnections"
+        case .cdnCrowd: "cdnCrowdEnabled"
         case .cdnMulti: "cdnMultiEnabled"
         case .cdnMaxNodes: "cdnMaxNodes"
         case .multiNic: "multiNicEnabled"
@@ -327,6 +341,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .autoRetryDelay: "autoRetryDelay"
         case .autoResumeOnStart: "autoResumeOnStart"
         case .userAgent: "userAgent"
+        case .siteRequestHeaders: "siteRequestHeadersTitle"
         }
     }
 
@@ -335,6 +350,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .saveDir: "defaultSaveDirDesc"
         case .rememberLastSaveDir: "rememberLastSaveDirDesc"
         case .silentDownload: "silentDownloadDesc"
+        case .silentAutoCategory: "silentAutoCategoryDesc"
         case .silentSkipSelection: "silentSkipSelectionDesc"
         case .useServerTime: "useServerTimeDesc"
         case .fileExistsBehavior: "fileExistsBehaviorDesc"
@@ -345,6 +361,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .dedupSameUrl: "mobileDedupSameUrlDesc"
         case .defaultSegments: "defaultThreadsDesc"
         case .autoMaxConnections: "autoMaxConnectionsDesc"
+        case .cdnCrowd: "cdnCrowdEnabledDesc"
         case .cdnMulti: "cdnMultiEnabledDesc"
         case .cdnMaxNodes: "cdnMaxNodesDesc"
         case .multiNic: "multiNicEnabledDesc"
@@ -355,6 +372,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
         case .autoRetryDelay: "autoRetryDelayDesc"
         case .autoResumeOnStart: "autoResumeOnStartDesc"
         case .userAgent: "userAgentDesc"
+        case .siteRequestHeaders: "siteRequestHeadersDesc"
         }
     }
 
@@ -367,7 +385,7 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
     func isVisible(in ctx: SettingsDownloadContext) -> Bool {
         let f = ctx.form
         switch self {
-        case .silentSkipSelection:
+        case .silentAutoCategory, .silentSkipSelection:
             return f.has(configKey) && f.bool(SettingsDownloadRow.silentDownload.configKey)
         case .idleFileScan:
             // 本机不为刷新 UI 周期轮询（03-settings §6.2）：回前台 10s 节流重扫代替；连接 NAS 时保留。
@@ -377,6 +395,8 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
                 && f.int(SettingsDownloadRow.defaultSegments.configKey, default: 0) == 0
         case .cdnMaxNodes:
             return f.has(configKey) && f.has(SettingsDownloadRow.cdnMulti.configKey) && f.bool(SettingsDownloadRow.cdnMulti.configKey)
+        case .siteRequestHeaders:
+            return f.host[configKey] != nil
         default:
             return f.has(configKey)
         }
@@ -389,8 +409,8 @@ nonisolated enum SettingsDownloadRow: String, CaseIterable, Identifiable {
 
 /// 已完成记录保留天数的下拉模式逻辑（镜像 GPUI `sections/retention.rs` 与 Web `retention.ts`）。
 nonisolated enum SettingsRetention {
-    /// 预设天数（0 = 从不），与下拉项一一对应。
-    static let presets = [0, 1, 7, 30]
+    /// 预设（0 = 从不，-1 = 立即），与下拉项一一对应；「立即」不放第一项，免得误触。
+    static let presets = [0, -1, 1, 7, 30]
     /// 切到「自定义」且没有可复用的自定义值时的起始天数（刻意不等于任何预设）。
     static let customStart = 14
     static let customID = "custom"

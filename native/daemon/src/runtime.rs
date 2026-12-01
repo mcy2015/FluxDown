@@ -71,6 +71,7 @@ impl Drop for EndpointGuard {
 async fn publish_endpoint_file(path: &Path, bound: SocketAddr) -> std::io::Result<()> {
     let endpoint = fluxdown_protocol::local_service::LocalEndpoint {
         rpc_url: format!("ws://{bound}/rpc"),
+        pipe: None,
     };
     let mut bytes = serde_json::to_vec(&endpoint).map_err(std::io::Error::other)?;
     bytes.push(b'\n');
@@ -153,13 +154,10 @@ pub async fn run_with(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let data_dir =
         fluxdown_engine::data_dir::resolve_data_dir(process_config.data_dir_override.as_deref())?;
+    #[cfg(target_os = "android")]
+    fluxdown_engine::logger::init_android(&data_dir, process_config.log_dir_override.as_deref())?;
+    #[cfg(not(target_os = "android"))]
     fluxdown_engine::logger::init_with_dir(&data_dir)?;
-    if let Err(error) = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .try_init()
-    {
-        tracing::debug!(%error, "daemon tracing subscriber initialization failed; retaining existing subscriber");
-    }
 
     let _process_lease = match DaemonProcessLease::acquire(&data_dir)? {
         Some(lease) => lease,
@@ -319,6 +317,7 @@ pub async fn run_with(
         .initialize_dynamic_projection()
         .await
         .map_err(|error| std::io::Error::other(error.message))?;
+    crate::disk_free::spawn_watcher(service.events().clone(), cancel.clone());
     // 常驻插件宿主：先装好 `flux.tasks` 出口，再启动 background 宿主。宿主启动不阻塞
     // 控制面就绪（单个插件的 main 初始化最长 30 s）。
     #[cfg(feature = "plugins")]
@@ -700,7 +699,9 @@ async fn initial_snapshot(
     })
 }
 
-fn take_engine_receivers(engine: &mut Engine) -> Result<EngineReceivers, std::io::Error> {
+pub(crate) fn take_engine_receivers(
+    engine: &mut Engine,
+) -> Result<EngineReceivers, std::io::Error> {
     let done = engine
         .manager
         .take_done_rx()
@@ -713,6 +714,14 @@ fn take_engine_receivers(engine: &mut Engine) -> Result<EngineReceivers, std::io
         .manager
         .take_missing_cleanup_rx()
         .ok_or_else(|| std::io::Error::other("missing cleanup receiver already taken"))?;
+    let retention_purge = engine
+        .manager
+        .take_retention_purge_rx()
+        .ok_or_else(|| std::io::Error::other("retention purge receiver already taken"))?;
+    let file_hash = engine
+        .manager
+        .take_file_hash_rx()
+        .ok_or_else(|| std::io::Error::other("file hash receiver already taken"))?;
     let (plugin_tx, plugin) = tokio::sync::mpsc::unbounded_channel();
     #[cfg(feature = "plugins")]
     {
@@ -737,11 +746,8 @@ fn take_engine_receivers(engine: &mut Engine) -> Result<EngineReceivers, std::io
             .ok_or_else(|| std::io::Error::other("plugin retry receiver already taken"))?;
         let retry_tx = plugin_tx.clone();
         tokio::spawn(async move {
-            while let Some((task_id, delay_ms)) = retry_events.recv().await {
-                if retry_tx
-                    .send(PluginEvent::Retry { task_id, delay_ms })
-                    .is_err()
-                {
+            while let Some(event) = retry_events.recv().await {
+                if retry_tx.send(PluginEvent::Retry(event)).is_err() {
                     break;
                 }
             }
@@ -753,6 +759,8 @@ fn take_engine_receivers(engine: &mut Engine) -> Result<EngineReceivers, std::io
         retry,
         plugin,
         missing_cleanup,
+        retention_purge,
+        file_hash,
     })
 }
 
@@ -766,6 +774,9 @@ fn apply_manager_settings(engine: &mut Engine, config: &HashMap<String, String>)
     engine
         .manager
         .set_cdn_multi_enabled(bool_config(config, "cdn_multi_enabled", false));
+    engine
+        .manager
+        .set_cdn_crowd_enabled(bool_config(config, "cdn_crowd_enabled", true));
     engine
         .manager
         .set_cdn_max_nodes(i32_config(config, "cdn_max_nodes", 0).clamp(0, 8));
@@ -795,10 +806,16 @@ fn apply_manager_settings(engine: &mut Engine, config: &HashMap<String, String>)
     engine
         .manager
         .set_idle_file_scan(bool_config(config, "idle_file_scan", false));
-    engine.manager.set_completed_record_retention_days(
-        u32::try_from(i32_config(config, "completed_record_retention_days", 0).clamp(0, 3650))
-            .unwrap_or(0),
-    );
+    engine
+        .manager
+        .set_hash_after_download(hash_after_download(config));
+    engine
+        .manager
+        .set_completed_record_retention_days(completed_record_retention_days(
+            config
+                .get("completed_record_retention_days")
+                .map(String::as_str),
+        ));
     #[cfg(feature = "bt")]
     engine
         .manager
@@ -813,6 +830,20 @@ fn configured_save_dir(config: &HashMap<String, String>, fallback: String) -> St
         .unwrap_or(fallback)
 }
 
+/// 「下载完成后计算哈希」开关与算法 → 引擎设置；关闭或算法无法识别时为 `None`。
+pub(crate) fn hash_after_download(
+    config: &HashMap<String, String>,
+) -> Option<fluxdown_engine::file_hash::HashAlgorithm> {
+    if !bool_config(config, "hash_after_download", false) {
+        return None;
+    }
+    let algorithm = config.get("hash_algorithm").map_or(
+        fluxdown_protocol::daemon_config_default("hash_algorithm"),
+        String::as_str,
+    );
+    fluxdown_engine::file_hash::HashAlgorithm::parse(algorithm)
+}
+
 fn bool_config(config: &HashMap<String, String>, key: &str, fallback: bool) -> bool {
     config
         .get(key)
@@ -824,6 +855,19 @@ fn i32_config(config: &HashMap<String, String>, key: &str, fallback: i32) -> i32
         .get(key)
         .and_then(|value| value.parse::<i32>().ok())
         .unwrap_or(fallback)
+}
+
+/// `completed_record_retention_days`：`-1` = 立即，`0` = 永不，`1..=3650` = 天数。
+/// 负值一律收成 `-1`，避免旧的 `clamp(0, 3650)` 把「立即」变成「从不」。
+pub(crate) fn completed_record_retention_days(value: Option<&str>) -> i32 {
+    let parsed = value
+        .and_then(|value| value.parse::<i32>().ok())
+        .unwrap_or(0);
+    if parsed < 0 {
+        -1
+    } else {
+        parsed.clamp(0, 3650)
+    }
 }
 
 fn u64_config(config: &HashMap<String, String>, key: &str, fallback: u64) -> u64 {
@@ -970,8 +1014,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        EndpointGuard, bind_control_plane, bootstrap_database, endpoint_file_path,
-        monitor_writer_lease, publish_endpoint_file,
+        EndpointGuard, bind_control_plane, bootstrap_database, completed_record_retention_days,
+        endpoint_file_path, monitor_writer_lease, publish_endpoint_file,
     };
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -999,6 +1043,17 @@ mod tests {
             .expect_err("strict bind must fail");
         assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
         assert!(error.to_string().contains(&addr.to_string()), "{error}");
+    }
+
+    #[test]
+    fn retention_sentinel_stays_immediate_and_zero_stays_never() {
+        assert_eq!(completed_record_retention_days(Some("-1")), -1);
+        assert_eq!(completed_record_retention_days(Some("-9")), -1);
+        assert_eq!(completed_record_retention_days(Some("0")), 0);
+        assert_eq!(completed_record_retention_days(Some("7")), 7);
+        assert_eq!(completed_record_retention_days(Some("99999")), 3650);
+        assert_eq!(completed_record_retention_days(None), 0);
+        assert_eq!(completed_record_retention_days(Some("nope")), 0);
     }
 
     #[tokio::test]
@@ -1113,7 +1168,7 @@ mod tests {
 
     const TICK: Duration = Duration::from_millis(5);
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn lease_monitor_keeps_running_until_cancelled_while_the_lease_holds() {
         let (verify, calls) = scripted(Vec::new());
         let cancel = CancellationToken::new();
@@ -1145,7 +1200,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn transient_check_failures_recover_but_persistent_ones_are_fatal() {
         // 两次瞬时失败后恢复：不误杀。
         let (verify, calls) = scripted(vec![Err(transient()), Err(transient())]);

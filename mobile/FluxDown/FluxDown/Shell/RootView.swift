@@ -40,6 +40,7 @@ struct RootView: View {
                     .onAppear { presented = route }
             }
             .toastHost(container.toasts, dismissLabel: L("close"))
+            .onAppear { container.startHostRestore() }
             #if FULL_FLAVOR
             .pluginAutoDisabledToasts()
             #endif
@@ -110,6 +111,12 @@ struct RootView: View {
         case .fileConflicts: FileConflictSheet()
         case .search: GlobalSearchScreen()
         case .queues: QueueManagerSheet()
+        case let .btTaskLimits(taskId):
+            #if FULL_FLAVOR
+            BtTaskLimitsSheet(taskId: taskId)
+            #else
+            EmptyView()
+            #endif
         }
     }
 

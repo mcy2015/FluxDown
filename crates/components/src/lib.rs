@@ -5,15 +5,22 @@
 
 mod busy;
 mod callout;
+mod fill_dialog;
 mod icons;
 mod kit;
 mod motion;
 mod qr;
 mod sidebar;
+pub mod size_units;
+pub mod toast;
 mod tooltip;
 
 pub use busy::{BusyHold, MIN_BUSY_VISIBLE};
 pub use callout::{CalloutTone, RevealCallout};
+pub use fill_dialog::{
+    FillExtra, FillField, FillFuture, FillSpec, FillSubmit, humanize_field, is_secret_field,
+    open_fill_dialog,
+};
 pub use icons::{ComponentAssets, FluxIcon, category_icon};
 pub use kit::{
     BusyExt, ControlExt, DIALOG_PRIMARY_KEY_CONTEXT, DialogIntent, IconControlExt, caption_number,
@@ -24,7 +31,7 @@ pub use kit::{
 pub use motion::{SlidingHighlight, StateLayer, color_transition};
 pub use qr::{MAX_QR_TEXT_LENGTH, QrPalette, qr_image};
 pub use sidebar::{SidebarChange, SidebarPanel, SidebarState, sidebar_toggle_button};
-pub use tooltip::tooltip_view;
+pub use tooltip::{tooltip_view, truncated_text};
 
 use fluxdown_ui_theme::active_theme;
 use gpui::prelude::FluentBuilder as _;

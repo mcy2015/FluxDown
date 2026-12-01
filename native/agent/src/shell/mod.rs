@@ -70,6 +70,14 @@ pub enum TrayAction {
     SessionEnd,
 }
 
+#[cfg(all(feature = "desktop", any(windows, test)))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DownloadDot {
+    Downloading,
+    Completed,
+    Failed,
+}
+
 /// 托盘的完整展示状态；宿主按值比较后只应用变化部分。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayModel {
@@ -85,6 +93,8 @@ pub struct TrayModel {
     pub tooltip: String,
     /// 托盘图标（跟随应用图标设置；macOS 恒为 [`TrayIconSource::Default`] 单色模板图）。
     pub icon: TrayIconSource,
+    #[cfg(all(windows, feature = "desktop"))]
+    pub(crate) download_dot: Option<DownloadDot>,
 }
 
 /// 托盘图标来源：默认由宿主按平台 / 明暗选内置图；其余是已缩放好的 PNG。
@@ -889,8 +899,8 @@ mod tests {
             let frame = receiver.try_recv().expect("replayed task intent");
             assert_eq!(frame.sequence, baseline.sequence + offset as u64 + 1);
             assert!(matches!(
-                frame.event,
-                ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if ids == [task_id]
+                &frame.event,
+                ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if *ids == [task_id]
             ));
         }
         state.launch_for_task_windows("already-ready");
@@ -901,8 +911,8 @@ mod tests {
         state.ui_snapshot_ready();
         let frame = receiver.try_recv().expect("new reconnect intent");
         assert!(matches!(
-            frame.event,
-            ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if ids == ["during-reconnect"]
+            &frame.event,
+            ServiceEvent::Agent(AgentEvent::CaptureTasksStarted(ids)) if *ids == ["during-reconnect"]
         ));
         assert!(matches!(
             receiver.try_recv(),

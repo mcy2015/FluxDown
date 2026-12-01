@@ -111,9 +111,18 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         ErrorReason::PeerOutdated => "errReasonPeerOutdated",
         ErrorReason::LinkUnavailable => "errReasonLinkUnavailable",
         ErrorReason::TargetDeviceOffline => "errReasonTargetDeviceOffline",
+        ErrorReason::RemoteTaskGone => "errReasonRemoteTaskGone",
         ErrorReason::TaskStateConflict => "errReasonTaskStateConflict",
         ErrorReason::TaskDeviceMismatch => "errReasonTaskDeviceMismatch",
         ErrorReason::SaveDirUnavailable => "errReasonSaveDirUnavailable",
+        ErrorReason::TaskFilesInUse => "errReasonTaskFilesInUse",
+        ErrorReason::TaskFilesNotDeleted => "errReasonTaskFilesNotDeleted",
+        ErrorReason::TaskFileClearPending => "errReasonTaskFileClearPending",
+        ErrorReason::BrowserRequestRequired => "taskErrorPostOnlyResume",
+        ErrorReason::TaskRestartTimeout => "errReasonTaskRestartTimeout",
+        ErrorReason::SyncInvalidHeaders => "errReasonSyncInvalidHeaders",
+        ErrorReason::SyncCredentialRequired => "errReasonSyncCredentialRequired",
+        ErrorReason::SyncFeatureMissing => "errReasonSyncFeatureMissing",
         ErrorReason::PaymentDisabled
         | ErrorReason::PaymentGatewayFailed
         | ErrorReason::PlanNotPurchasable
@@ -126,8 +135,17 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::ReferralAlreadyUsed
         | ErrorReason::ReferralPlanExcluded
         | ErrorReason::ReferralCodeTaken => return crate::billing::billing_reason_key(reason),
-        // 插件市场、Doctor、API 服务切换与云端推送由各自页面展示；这里退回按 code 的通用文案。
-        ErrorReason::MarketUnreachable
+        // 插件市场、Doctor、API 服务切换与云端推送由各自页面展示;AI 助手的额度、会话上限与确认过期由
+        // 助手面板展示;云端主题市场由外观页展示;这里退回按 code 的通用文案。
+        ErrorReason::AssistantQuotaExceeded
+        | ErrorReason::AssistantSessionLimit
+        | ErrorReason::AssistantConfirmExpired
+        | ErrorReason::CloudThemeInvalid
+        | ErrorReason::CloudThemeUnchanged
+        | ErrorReason::CloudThemePendingLimit
+        | ErrorReason::CloudThemeNameTaken
+        | ErrorReason::CloudThemeTooSimilar
+        | ErrorReason::MarketUnreachable
         | ErrorReason::MarketIndexInvalid
         | ErrorReason::MarketIndexRollback
         | ErrorReason::PluginNotInMarket
@@ -147,6 +165,7 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::NotifyDisabled
         | ErrorReason::NotifyTargetInvalid
         | ErrorReason::SoundUnplayable
+        | ErrorReason::RssImageProxyUnverifiable
         | ErrorReason::Unknown => return None,
     })
 }
@@ -213,8 +232,6 @@ fn generic_key(code: ApplicationErrorCode) -> &'static str {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use std::sync::Arc;
-
     use fluxdown_ui_i18n::I18nCatalog;
 
     use super::*;
@@ -404,7 +421,7 @@ mod tests {
 
     #[test]
     fn every_mapped_key_exists_in_both_locales() {
-        let catalog = Arc::new(I18nCatalog::load_embedded().expect("embedded catalog"));
+        let catalog = I18nCatalog::load_embedded().expect("embedded catalog");
         let reasons = [
             ErrorReason::InvalidCredentials,
             ErrorReason::InvalidVerificationCode,
@@ -439,9 +456,13 @@ mod tests {
             ErrorReason::PeerOutdated,
             ErrorReason::LinkUnavailable,
             ErrorReason::TargetDeviceOffline,
+            ErrorReason::RemoteTaskGone,
             ErrorReason::TaskStateConflict,
             ErrorReason::TaskDeviceMismatch,
             ErrorReason::SaveDirUnavailable,
+            ErrorReason::TaskFilesInUse,
+            ErrorReason::TaskFilesNotDeleted,
+            ErrorReason::TaskFileClearPending,
         ];
         let contexts = [
             ErrorContext::General,

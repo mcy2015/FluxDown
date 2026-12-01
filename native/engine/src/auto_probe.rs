@@ -428,6 +428,12 @@ mod tests {
     async fn fake_server(
         reply: Option<&'static str>,
     ) -> std::io::Result<(u16, Arc<std::sync::atomic::AtomicUsize>)> {
+        fake_server_with(move |_| reply).await
+    }
+
+    async fn fake_server_with(
+        reply: impl Fn(&[u8]) -> Option<&'static str> + Copy + Send + 'static,
+    ) -> std::io::Result<(u16, Arc<std::sync::atomic::AtomicUsize>)> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
@@ -445,7 +451,7 @@ mod tests {
                             Ok(n) => seen.extend_from_slice(&buf[..n]),
                         }
                     }
-                    match reply {
+                    match reply(&seen) {
                         Some(reply) => {
                             if let Err(error) = socket.write_all(reply.as_bytes()).await {
                                 tracing::debug!("fake server peer closed early: {error}");
@@ -489,6 +495,9 @@ mod tests {
         let mut params =
             crate::downloader::test_support::params_with_interceptor(url, crate::intercept::noop())
                 .await?;
+        // 生产的起飞 client 在竞速前就已构建。用同一装配路径初始化共享根证书库，
+        // 不把 nextest 独立进程首次读取系统证书的时间算进错峰断言。
+        params.client = crate::downloader::build_client(&params.proxy_config, "")?;
         params.auto_proxy = Some(Arc::new(AutoProxyCtx {
             host: host.to_string(),
             user_agent: String::new(),
@@ -503,6 +512,10 @@ mod tests {
     /// 原始缺陷的端到端回归：直连被拒时不再等 3 轮退避重试（黑洞时约 63s）
     /// 后整任务失败，而是立即经系统代理拿到响应，并就地接管任务出口。
     #[tokio::test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows 的回环拒绝约 2 秒后才到，晚于错峰；错峰接管由 silent_direct_yields_to_proxy_after_stagger_and_stays_alternate 覆盖"
+    )]
     async fn refused_direct_is_taken_over_by_proxy_without_waiting() -> TestResult {
         let (proxy_port, proxy_hits) = fake_server(Some(OK_RESPONSE)).await?;
         let url = format!("http://127.0.0.1:{}/f.bin", closed_port()?);
@@ -510,7 +523,7 @@ mod tests {
         let mut params = race_params(&url, &host, vec![system_proxy_path(proxy_port)]).await?;
 
         let started = std::time::Instant::now();
-        let probed = race_probe(&mut params, ProbeKind::HeldGet).await?;
+        let probed = race_probe(&mut params, ProbeKind::Held).await?;
         let elapsed = started.elapsed();
 
         assert!(
@@ -541,6 +554,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn head_not_supported_does_not_mask_get_transport_failure() -> TestResult {
+        let (direct_port, _) = fake_server_with(|request| {
+            Some(if request.starts_with(b"HEAD ") {
+                "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                // Both GET probes reach the server, but it closes without sending headers.
+                ""
+            })
+        })
+        .await?;
+        let (proxy_port, _) = fake_server(Some(OK_RESPONSE)).await?;
+        let url = format!("http://127.0.0.1:{direct_port}/f.bin");
+        let host = format!("race-get-closed-{proxy_port}.test");
+        let mut params = race_params(&url, &host, vec![system_proxy_path(proxy_port)]).await?;
+
+        let probed = race_probe(&mut params, ProbeKind::HeadAndRange).await?;
+
+        assert_eq!(probed.info.total_bytes, 5);
+        assert_eq!(params.proxy_config.port, proxy_port);
+        let ctx = params.auto_proxy.as_ref().ok_or("ctx")?;
+        assert_eq!(ctx.start_label, route::PROXY_FAILOVER_SYSTEM);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn silent_direct_yields_to_proxy_after_stagger_and_stays_alternate() -> TestResult {
         let (direct_port, _) = fake_server(None).await?;
         let (proxy_port, _) = fake_server(Some(OK_RESPONSE)).await?;
@@ -549,7 +587,7 @@ mod tests {
         let mut params = race_params(&url, &host, vec![system_proxy_path(proxy_port)]).await?;
 
         let started = std::time::Instant::now();
-        race_probe(&mut params, ProbeKind::HeldGet).await?;
+        race_probe(&mut params, ProbeKind::Held).await?;
         let elapsed = started.elapsed();
 
         assert!(elapsed >= STAGGER_COLD, "错峰内不得抢跑备选: {elapsed:?}");
@@ -573,7 +611,7 @@ mod tests {
         let host = format!("race-404-{proxy_port}.test");
         let mut params = race_params(&url, &host, vec![system_proxy_path(proxy_port)]).await?;
 
-        let result = race_probe(&mut params, ProbeKind::HeldGet).await;
+        let result = race_probe(&mut params, ProbeKind::Held).await;
 
         assert!(result.is_err(), "404 是服务器结论，不是路径问题");
         assert_eq!(

@@ -1,5 +1,6 @@
 //! 分类匹配索引：由偏好 `custom_categories` 构建，按扩展名 / 正则 / 网址通配符把任务归类。
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use fluxdown_protocol::CustomCategoryDto;
@@ -50,6 +51,16 @@ enum Matcher {
 pub(crate) struct CategoryRule {
     pub(crate) dto: CustomCategoryDto,
     matcher: Matcher,
+}
+
+impl Matcher {
+    fn matches_name(&self, name: &str, extension: Option<&str>) -> bool {
+        match self {
+            Self::Extensions(extensions) => extension.is_some_and(|ext| extensions.contains(ext)),
+            Self::Regex(regex) => regex.as_ref().is_some_and(|regex| regex.is_match(name)),
+            _ => false,
+        }
+    }
 }
 
 /// 按 `position` 排序的分类规则集合。
@@ -110,6 +121,10 @@ impl CategoryIndex {
         &self.rules
     }
 
+    pub(crate) fn into_dtos(self) -> Vec<CustomCategoryDto> {
+        self.rules.into_iter().map(|rule| rule.dto).collect()
+    }
+
     /// 可见规则（`visible=false` 的隐藏）。
     pub(crate) fn visible(&self) -> impl Iterator<Item = &CategoryRule> {
         self.rules.iter().filter(|rule| rule.dto.visible)
@@ -119,15 +134,10 @@ impl CategoryIndex {
         match &rule.matcher {
             Matcher::All => true,
             Matcher::Other => false,
-            Matcher::Extensions(extensions) => task
-                .extension()
-                .is_some_and(|extension| extensions.contains(extension)),
-            Matcher::Regex(regex) => regex
-                .as_ref()
-                .is_some_and(|regex| regex.is_match(&task.name)),
             Matcher::Url(regex) => regex
                 .as_ref()
                 .is_some_and(|regex| regex.is_match(task.share_url())),
+            _ => rule.matcher.matches_name(&task.name, task.extension()),
         }
     }
 
@@ -136,6 +146,9 @@ impl CategoryIndex {
         let Some(rule) = self.rules.iter().find(|rule| rule.dto.id == id) else {
             return false;
         };
+        if !task.category_override.is_empty() {
+            return task.category_override == id || matches!(rule.matcher, Matcher::All);
+        }
         match rule.matcher {
             Matcher::Other => !self
                 .rules
@@ -149,7 +162,10 @@ impl CategoryIndex {
     /// 任务命中的首个（非 all/other）分类 id；无 → `builtin_other`。
     /// 网址规则固定优先：先在网址规则里找首条命中，再退回文件名规则（列表顺序），
     /// 与引擎落点路由 `save_dir_for` 的优先级一致。
-    pub(crate) fn category_of(&self, task: &DownloadTaskView) -> &str {
+    pub(crate) fn category_of<'a>(&'a self, task: &'a DownloadTaskView) -> &'a str {
+        if !task.category_override.is_empty() {
+            return &task.category_override;
+        }
         let specific = || {
             self.rules
                 .iter()
@@ -165,6 +181,29 @@ impl CategoryIndex {
         hit.map_or("builtin_other", |rule| rule.dto.id.as_str())
     }
 
+    /// 按文件名匹配种子成员，不参与网址匹配。返回规则下标，未命中由调用方归入「其他」。
+    pub(crate) fn rule_index_for_file_name(&self, name: &str) -> Option<usize> {
+        if name.is_empty() {
+            return None;
+        }
+        let extension = name
+            .rsplit_once('.')
+            .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+            .map(|(_, ext)| {
+                if ext.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    Cow::Owned(ext.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(ext)
+                }
+            });
+        self.rules
+            .iter()
+            .zip(&self.first_with_id)
+            .position(|(rule, first)| {
+                *first && rule.matcher.matches_name(name, extension.as_deref())
+            })
+    }
+
     /// 对任务命中的每个分类 id 调用一次 `emit`：与对每个不同 id 逐个调用 [`Self::matches`]
     /// 等价（重复 id 只认首条规则；`other` 仅在没有任何具体分类命中时命中），但任务只
     /// 对各规则求值一次，供一次扫描得出全部分类计数。
@@ -173,6 +212,17 @@ impl CategoryIndex {
         task: &DownloadTaskView,
         mut emit: impl FnMut(&'a str),
     ) {
+        if !task.category_override.is_empty() {
+            for (rule, first_with_id) in self.rules.iter().zip(&self.first_with_id) {
+                if *first_with_id
+                    && (rule.dto.id == task.category_override
+                        || matches!(rule.matcher, Matcher::All))
+                {
+                    emit(&rule.dto.id);
+                }
+            }
+            return;
+        }
         let mut specific_hit = false;
         let mut other_ids: Vec<&'a str> = Vec::new();
         for (rule, first_with_id) in self.rules.iter().zip(&self.first_with_id) {

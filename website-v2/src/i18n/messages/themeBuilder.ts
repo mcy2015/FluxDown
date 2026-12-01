@@ -1,7 +1,7 @@
 import { defineMessages } from "../define";
 
 /** 主题构建器 `/theme-builder/` 文案:编辑器(tb)与桌面客户端预览(mock)。 */
-export const themeBuilder = defineMessages({
+export const themeBuilder = defineMessages("themeBuilder", {
   en: {
     metaTitle: "Theme Builder — FluxDown",
     metaDescription:
@@ -235,14 +235,14 @@ export const themeBuilder = defineMessages({
       },
       importSuccess: (name: string, n: number) => (n > 0 ? `Imported ${name} with ${n} diagnostic${n === 1 ? "" : "s"}` : `Imported ${name}`),
       importError: (reason: string) => `Import failed: ${reason}`,
-      marketLoading: "Loading theme from the market…",
+      marketLoading: "Loading theme from the cloud…",
       exportSuccess: (name: string) => `Exported theme: ${name}`,
       resetSuccess: "Theme reset to FluxDown Default",
     },
     gpuiMock: {
       searchPlaceholder: "Search tasks...",
       view: "View",
-      newDownload: "New Download",
+      newDownload: "New Task",
       toggleMode: "Toggle dark / light preview",
       collapseSidebar: "Collapse sidebar",
       expandSidebar: "Expand sidebar",
@@ -527,14 +527,14 @@ export const themeBuilder = defineMessages({
       },
       importSuccess: (name: string, n: number) => (n > 0 ? `已导入 ${name}，${n} 条诊断` : `已导入 ${name}`),
       importError: (reason: string) => `导入失败：${reason}`,
-      marketLoading: "正在从主题市场加载主题…",
+      marketLoading: "正在从云端加载主题…",
       exportSuccess: (name: string) => `已导出主题：${name}`,
       resetSuccess: "已重置为 FluxDown 默认主题",
     },
     gpuiMock: {
       searchPlaceholder: "搜索任务...",
       view: "视图",
-      newDownload: "新建下载",
+      newDownload: "新建任务",
       toggleMode: "切换暗色 / 亮色预览",
       collapseSidebar: "收起侧栏",
       expandSidebar: "展开侧栏",

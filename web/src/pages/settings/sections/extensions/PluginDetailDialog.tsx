@@ -25,21 +25,27 @@ export function PluginDetailDialog({
   detail,
   onClose,
   onAudit,
+  onFeedback,
   archiveRules,
   archiveDisabled = true,
   archiveBusy = false,
   archiveMessage = null,
   onArchiveRefresh,
+  syncSection,
 }: {
   detail: PluginDetail | null
   onClose: () => void
   /** 已安装插件才提供：打开该插件的审计记录。 */
   onAudit?: (identity: string) => void
+  /** 仅已安装插件提供反馈入口。 */
+  onFeedback?: () => void
   archiveRules?: PluginArchiveRulesDto | null
   archiveDisabled?: boolean
   archiveBusy?: boolean
   archiveMessage?: 'success' | 'error' | null
   onArchiveRefresh?: () => void
+  /** 仅已安装插件提供：云同步开关区（`PluginSyncToggles`）。 */
+  syncSection?: ReactNode
 }) {
   const t = useT()
   const shown = detail
@@ -56,10 +62,19 @@ export function PluginDetailDialog({
           onCancel={onClose}
           onOk={onClose}
           extra={
-            shown && onAudit ? (
-              <Button variant="outline" onClick={() => onAudit(shown.identity)}>
-                {t('pluginAuditOpenForPlugin')}
-              </Button>
+            shown && (onAudit || onFeedback) ? (
+              <div className="flex flex-wrap gap-2">
+                {onAudit ? (
+                  <Button variant="outline" onClick={() => onAudit(shown.identity)}>
+                    {t('pluginAuditOpenForPlugin')}
+                  </Button>
+                ) : null}
+                {onFeedback ? (
+                  <Button variant="outline" onClick={onFeedback}>
+                    {t('plugFeedbackTitle')}
+                  </Button>
+                ) : null}
+              </div>
             ) : undefined
           }
         />
@@ -144,6 +159,7 @@ export function PluginDetailDialog({
               </div>
             </>
           ) : null}
+          {syncSection}
           <SectionTitle>{t('pluginDetailUsage')}</SectionTitle>
           <div className="text-xs text-muted-foreground">{t('pluginDetailUsageBody')}</div>
         </div>

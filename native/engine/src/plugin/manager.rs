@@ -4,7 +4,7 @@
 //! install/uninstall/toggle 写（整表原子替换），resolve/hook match 读。**不用 arc-swap**
 //! （workspace 无此依赖且约束禁新增）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -22,11 +22,12 @@ use crate::subscription::{
 };
 
 use super::call_egress::{CallEgress, EgressOutcome, EgressPlan, PlanTask, plan_call, route_name};
+use super::diagnostic::PluginFailureDiagnostic;
 use super::manifest::{
     PERMISSION_AUTH, PERMISSION_FFMPEG, PERMISSION_YTDLP, PluginManifest, SettingField,
     SettingType, is_safe_relative_path, is_valid_identity,
 };
-use super::quickjs::HARD_TIMEOUT_CEILING;
+use super::quickjs::{HARD_TIMEOUT_CEILING, RESOLVE_TIMEOUT_CEILING};
 use super::runtime::{
     AuthRequest, AuthResult, ExecutionBudget, HostContext, ManifestItem, PluginBridge,
     PluginEntryKind, PluginError, PluginEvent, PluginScript, ResolveManifest, ResolveRequest,
@@ -137,11 +138,82 @@ impl PluginLoadStatus {
     }
 }
 
-/// 安装前的启停相关 config 键快照（失败时原样恢复）。
+/// config 键 `plugin.<identity>.source` 的取值：FluxCloud 私有商店安装。键缺省 = 公开市场 / 本机包 /
+/// 旧版安装（兼容既有数据，不需要迁移）。公开市场路径（`MarketClient`、撤回轮询）不触碰该来源的插件。
+pub const SOURCE_PRIVATE: &str = "private";
+
+/// 插件安装来源（云同步据此判定能否跨设备安装）。
+///
+/// 安装渠道（`Market` / `Private` / `Local`）持久化在 config `plugin.<identity>.origin`；
+/// `Dev` 由 dev 副本推导、不落库；没有记录的旧安装为 `Legacy`。与 [`SOURCE_PRIVATE`] 来源标记互不
+/// 替代：`source` 只表达「是否私有商店」，语义不变。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginOrigin {
+    /// 公开市场安装。
+    Market,
+    /// FluxCloud 私有商店安装。
+    Private,
+    /// 本机包安装（安装文件 / zip 上传 / 目录安装）。
+    Local,
+    /// 开发模式副本。
+    Dev,
+    /// 旧版安装或来源未知。
+    Legacy,
+}
+
+impl PluginOrigin {
+    /// wire 取值：`market` / `private` / `local` / `dev` / `legacy`。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Market => "market",
+            Self::Private => "private",
+            Self::Local => "local",
+            Self::Dev => "dev",
+            Self::Legacy => "legacy",
+        }
+    }
+
+    /// 解析持久化值；只有安装渠道会落库，其余（含损坏值）按未知处理。
+    fn parse_installed(value: &str) -> Option<Self> {
+        match value {
+            "market" => Some(Self::Market),
+            "private" => Some(Self::Private),
+            "local" => Some(Self::Local),
+            _ => None,
+        }
+    }
+
+    /// 该渠道写入 `plugin.<identity>.source` 的标记（只有私有商店有）。
+    fn source_marker(self) -> Option<&'static str> {
+        (self == Self::Private).then_some(SOURCE_PRIVATE)
+    }
+}
+
+/// 卸载记录的 config 键前缀：`plugin_removed.<identity>` = 卸载时刻 unix 毫秒。
+/// 刻意放在 `plugin.<identity>.` 命名空间之外，卸载时的 `purge_config` 因此不会清掉它。
+pub const REMOVAL_KEY_PREFIX: &str = "plugin_removed.";
+
+fn removal_key(identity: &str) -> String {
+    format!("{REMOVAL_KEY_PREFIX}{identity}")
+}
+
+fn unix_ms_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// 安装前的启停与来源相关 config 键快照（失败时原样恢复）。
 struct InstallState {
     enabled: Option<String>,
     disabled_reason: Option<String>,
     revoked_version: Option<String>,
+    source: Option<String>,
+    origin: Option<String>,
+    /// `plugin_removed.<identity>`：安装会清除卸载记录，失败时连同其余键一起恢复。
+    removed_at: Option<String>,
 }
 
 /// 读取已安装目录 manifest 的版本（决定安装后的启停规则，读不到即安装失败）。
@@ -293,8 +365,8 @@ pub struct PluginInfo {
     /// 加载状态：`Loaded` 表示已通过启动时的 manifest/源码加载，`Failed` 表示
     /// 目录仍存在但加载失败。与 `enabled` 分离：手动禁用的插件仍可能已加载。
     pub load_status: String,
-    /// 加载失败的可读原因；加载成功时为空。
-    pub load_error: String,
+    /// Safe loading diagnostic for a failed plugin; loaded plugins have none.
+    pub load_detail: Option<PluginFailureDiagnostic>,
     /// manifest 声明的贡献点（视图 / 命令 / 嗅探规则）；加载失败的插件为空。
     pub contributions: super::manifest::ContributesDecl,
     /// 视图图标 SVG 文本（view id → 内容）；加载失败的插件为空。
@@ -313,6 +385,10 @@ pub struct PluginInfo {
     pub package_revision: u64,
     /// 插件包绝对目录；仅已加载插件为 Some。
     pub package_dir: Option<String>,
+    /// 安装来源：空 = 公开市场 / 本机包 / 旧版安装（及 dev 副本）；[`SOURCE_PRIVATE`] = 私有商店。
+    pub source: String,
+    /// 云同步用安装来源（[`PluginOrigin::as_str`]）：`market` / `private` / `local` / `dev` / `legacy`。
+    pub origin: String,
 }
 
 /// 目录或 dev 配置仍存在、但没有进入运行时快照的插件。
@@ -321,12 +397,13 @@ pub struct PluginInfo {
 /// 但管理页仍需要看到它，才能展示原因并允许用户卸载或修复。
 #[derive(Debug, Clone)]
 struct FailedPlugin {
+    /// A failed dev copy keeps its registration identity, even if the manifest changed it.
     identity: String,
     /// 实际扫描到的插件目录。identity 可能来自非法 manifest，不能反向拼接路径。
     dir: Box<Path>,
     manifest: Option<Box<PluginManifest>>,
     dev_mode: bool,
-    error: String,
+    error: PluginError,
 }
 
 /// 插件管理器。
@@ -344,6 +421,8 @@ pub struct PluginManager {
     /// 串行化 `load_all`：扫描 + 整表替换非原子，交错的两次重载会用旧快照
     /// 覆盖新的启停/熔断状态。
     load_lock: tokio::sync::Mutex<()>,
+    /// 串行化安装（落盘 → 来源重查 → 写来源 → 加载），让「公开安装不得覆盖私有来源」的检查原子。
+    install_lock: tokio::sync::Mutex<()>,
     audit: super::audit::AuditLog,
     /// 常驻宿主（`main`）的运行态：宿主表、视图会话、定时器、任务端口。
     host: host_manager::HostState,
@@ -444,6 +523,7 @@ impl PluginManager {
             archive_rule_updates_notify: Arc::new(tokio::sync::Notify::new()),
             archive_rule_updates_started: AtomicBool::new(false),
             publish_lock: tokio::sync::Mutex::new(()),
+            install_lock: tokio::sync::Mutex::new(()),
             egress_source: std::sync::RwLock::new(None),
         }
     }
@@ -543,10 +623,18 @@ impl PluginManager {
 
     /// 扫描根目录 + `plugin.dev.*` 键，解析并加载全部插件。
     pub async fn load_all(&self) {
+        // Individual plugin failures are recorded in the snapshot; log scan-level failures.
+        if let Err(error) = self.load_plugins(None).await {
+            crate::logger::report_error("plugin", "load_all", &error);
+        }
+    }
+
+    async fn load_plugins(&self, install_dir: Option<&Path>) -> Result<(), PluginError> {
         let _serial = self.load_lock.lock().await;
         self.migrate_consent().await;
         let mut loaded: Vec<LoadedPlugin> = Vec::new();
         let mut failed: Vec<FailedPlugin> = Vec::new();
+        let mut validated_install = false;
 
         // 1. 安装目录下的子目录。
         if let Ok(mut rd) = tokio::fs::read_dir(&self.root).await {
@@ -556,12 +644,24 @@ impl PluginManager {
                     .file_name()
                     .is_some_and(|name| name.to_string_lossy().starts_with('.'));
                 if path.is_dir() && !is_internal_dir {
+                    let is_install = install_dir == Some(path.as_path());
+                    // Validate the package itself before a same-identity dev copy can replace it.
                     match self.load_one(&path, false, None).await {
-                        Ok(p) => loaded.push(p),
+                        Ok(p) => {
+                            if is_install {
+                                self.validate_plugin(&p).await?;
+                                validated_install = true;
+                            }
+                            loaded.push(p);
+                        }
+                        Err(p) if is_install => return Err(p.error),
                         Err(p) => failed.push(p),
                     }
                 }
             }
+        }
+        if install_dir.is_some() && !validated_install {
+            return Err(PluginError::LoadFailed("未找到刚安装的插件目录".to_owned()));
         }
 
         // 2. dev 插件（plugin.dev.<identity> = abs path）。
@@ -609,6 +709,7 @@ impl PluginManager {
         self.reconcile_hosts().await;
         self.initialize_archive_rule_packs().await;
         self.archive_rule_updates_notify.notify_one();
+        Ok(())
     }
 
     /// 加载单个插件目录。失败记 warn 并保留诊断信息（不阻塞其他插件）。
@@ -627,7 +728,9 @@ impl PluginManager {
                     dir: dir.to_path_buf().into_boxed_path(),
                     manifest: None,
                     dev_mode: dev,
-                    error: format!("读取 manifest.json 失败: {error}"),
+                    error: PluginError::ManifestInvalid(format!(
+                        "读取 manifest.json 失败: {error}"
+                    )),
                 };
                 log_info!("[plugin] 跳过 {dir:?}: {}", failure.error);
                 return Err(failure);
@@ -638,11 +741,11 @@ impl PluginManager {
                 if let Err(error) = manifest.validate() {
                     log_info!("[plugin] 跳过 {dir:?}: manifest 非法: {error}");
                     return Err(FailedPlugin {
-                        identity: manifest.identity.clone(),
+                        identity: identity_hint.unwrap_or(&manifest.identity).to_owned(),
                         dir: dir.to_path_buf().into_boxed_path(),
                         manifest: Some(Box::new(manifest)),
                         dev_mode: dev,
-                        error: error.to_string(),
+                        error,
                     });
                 }
                 manifest
@@ -654,7 +757,7 @@ impl PluginManager {
                     dir: dir.to_path_buf().into_boxed_path(),
                     manifest: None,
                     dev_mode: dev,
-                    error: error.to_string(),
+                    error,
                 });
             }
         };
@@ -672,11 +775,14 @@ impl PluginManager {
                 self.app_version
             );
             return Err(FailedPlugin {
-                identity: manifest.identity.clone(),
+                identity: identity_hint.unwrap_or(&manifest.identity).to_owned(),
                 dir: dir.to_path_buf().into_boxed_path(),
                 manifest: Some(Box::new(manifest)),
                 dev_mode: dev,
-                error: format!("需要 App ≥ {}，当前 {}", required_version, self.app_version),
+                error: PluginError::LoadFailed(format!(
+                    "需要 App ≥ {}，当前 {}",
+                    required_version, self.app_version
+                )),
             });
         }
 
@@ -779,14 +885,14 @@ impl PluginManager {
                 }
             }
         }
-        if let Err(e) = file_check {
-            log_info!("[plugin] 跳过 {}: {e}", manifest.identity);
+        if let Err(error) = file_check {
+            log_info!("[plugin] 跳过 {}: {error}", manifest.identity);
             return Err(FailedPlugin {
-                identity: manifest.identity.clone(),
+                identity: identity_hint.unwrap_or(&manifest.identity).to_owned(),
                 dir: dir.to_path_buf().into_boxed_path(),
-                manifest: Some(Box::new(manifest.clone())),
+                manifest: Some(Box::new(manifest)),
                 dev_mode: dev,
-                error: e.to_string(),
+                error,
             });
         }
 
@@ -804,10 +910,10 @@ impl PluginManager {
 
         // 入口脚本：dev 与非 dev 都在加载期读一遍——缺失或不可读直接判定加载失败并点名
         // 文件，而不是等到调用时才报「未提供 resolver」。非 dev 另存缓存；dev 每次调用重读。
-        let fail = |error: String| {
+        let fail = |error: PluginError| {
             log_info!("[plugin] 跳过 {}: {error}", manifest.identity);
             FailedPlugin {
-                identity: manifest.identity.clone(),
+                identity: identity_hint.unwrap_or(&manifest.identity).to_owned(),
                 dir: dir.to_path_buf().into_boxed_path(),
                 manifest: Some(Box::new(manifest.clone())),
                 dev_mode: dev,
@@ -850,7 +956,7 @@ impl PluginManager {
         if let Some(source) = archive_source.as_deref()
             && let Err(error) = self.runtime.check_compile(source)
         {
-            return Err(fail(format!("archive 脚本编译失败: {error}")));
+            return Err(fail(error));
         }
         let (
             resolver_cache,
@@ -872,32 +978,17 @@ impl PluginManager {
             )
         };
 
-        let identity = manifest.identity.clone();
-        let enabled_str = self
-            .db
-            .get_config(&format!("plugin.{identity}.enabled"))
-            .await
-            .ok()
-            .flatten();
-        let reason_str = self
-            .db
-            .get_config(&format!("plugin.{identity}.disabled_reason"))
-            .await
-            .ok()
-            .flatten();
-        let disabled_reason = reason_str
-            .as_deref()
-            .map(DisabledReason::parse)
-            .unwrap_or(DisabledReason::None);
-        // 无 enabled 键 = 新装默认启用。
-        let mut enabled = enabled_str.as_deref().map(|v| v == "true").unwrap_or(true);
-        let mut disabled_reason = disabled_reason;
-        // 授权判定：任一待授权项非空 → 视为禁用（不写 enabled 键，授权后直接生效）。
-        let consent = self.read_consent(&identity).await;
-        let (pending_perms, pending_hosts) = super::consent::pending(&manifest, consent.as_ref());
-        if !pending_perms.is_empty() || !pending_hosts.is_empty() {
-            enabled = false;
-            disabled_reason = DisabledReason::ConsentRequired;
+        let (mut enabled, mut disabled_reason) = self.plugin_state(&manifest.identity).await;
+        // Consent blocks a plugin that would otherwise be enabled. Keep an
+        // existing disable reason; the pending grants are listed separately.
+        if enabled {
+            let consent = self.read_consent(&manifest.identity).await;
+            let (pending_perms, pending_hosts) =
+                super::consent::pending(&manifest, consent.as_ref());
+            if !pending_perms.is_empty() || !pending_hosts.is_empty() {
+                enabled = false;
+                disabled_reason = DisabledReason::ConsentRequired;
+            }
         }
 
         let main_entry = manifest.main.as_ref().map(|m| dir.join(&m.entry));
@@ -1111,12 +1202,15 @@ impl PluginManager {
             Some(PluginError::Timeout)
                 if egress.is_some_and(|egress| egress.observer().network_caused_timeout()) =>
             {
-                log_info!("[plugin:{identity}] 超时由网络造成（断网 / 仍在等待网络），不计入熔断");
+                tracing::debug!(
+                    identity,
+                    "network timeout does not count toward plugin circuit breaker"
+                );
             }
-            Some(PluginError::Timeout | PluginError::MemoryLimitExceeded) => {
+            Some(error @ (PluginError::Timeout | PluginError::MemoryLimitExceeded)) => {
                 let n = streak.fetch_add(1, Ordering::SeqCst) + 1;
                 if n >= CIRCUIT_BREAKER_THRESHOLD {
-                    self.trip_circuit_breaker(identity).await;
+                    self.trip_circuit_breaker(identity, error).await;
                 }
             }
             _ => streak.store(0, Ordering::SeqCst),
@@ -1488,6 +1582,23 @@ impl PluginManager {
     /// 通知平面：遍历声明该事件且 match 命中的启用插件，逐个在插件 runtime 上 spawn
     /// invoke_hook。**全部 fire-and-forget，本函数立即返回**。
     pub async fn notify(self: &Arc<Self>, event: PluginEvent) {
+        self.dispatch_notification(event, None).await;
+    }
+
+    pub(crate) async fn track_failure_notification(
+        self: &Arc<Self>,
+        event: PluginEvent,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut pending = Vec::new();
+        self.dispatch_notification(event, Some(&mut pending)).await;
+        pending
+    }
+
+    async fn dispatch_notification(
+        self: &Arc<Self>,
+        event: PluginEvent,
+        mut pending: Option<&mut Vec<tokio::task::JoinHandle<()>>>,
+    ) {
         let snapshot = self.plugins.read().await.clone();
         let ev_name = event.declared_name();
         let url = event.url().to_string();
@@ -1502,7 +1613,10 @@ impl PluginManager {
                 .as_ref()
                 .is_some_and(|m| m.events.iter().any(|e| e == ev_name))
             {
-                self.deliver_host_event(&p.manifest.identity, event.clone());
+                let work = self.deliver_host_event(&p.manifest.identity, event.clone());
+                if let Some(pending) = &mut pending {
+                    pending.push(work);
+                }
             }
             let Some(hooks) = &p.manifest.hooks else {
                 continue;
@@ -1568,8 +1682,12 @@ impl PluginManager {
             let dev = p.dev;
             let hooks_entry = p.hooks_entry.clone();
             let hooks_cache = p.hooks_cache.clone();
+            let local_work = activity_task_id
+                .as_ref()
+                .map(|_| crate::transfer_activity::LocalWorkGuard::new(sink.clone()));
 
-            handle.spawn(async move {
+            let work = handle.spawn(async move {
+                let _local_work = local_work;
                 if let Some(tid) = &activity_task_id {
                     sink.emit(EngineEvent::PluginHookActivity {
                         task_id: tid.clone(),
@@ -1604,18 +1722,21 @@ impl PluginManager {
                     });
                 }
             });
+            if let Some(pending) = &mut pending {
+                pending.push(work);
+            }
         }
     }
 
-    /// resolve 预算：manifest `timeoutMs` 可下调，30s 硬顶；`memoryLimitMb` 替换默认
-    /// 堆上限，[`RESOLVE_MEMORY_CEILING`] 硬顶。
+    /// resolve 预算：manifest `timeoutMs` 可上下调，[`RESOLVE_TIMEOUT_CEILING`] 硬顶；
+    /// `memoryLimitMb` 替换默认堆上限，[`RESOLVE_MEMORY_CEILING`] 硬顶。
     fn resolve_budget_for(&self, manifest: &PluginManifest) -> ExecutionBudget {
         let resolver = manifest.resolvers.first();
         let timeout = resolver
             .and_then(|r| r.timeout_ms)
             .map(Duration::from_millis)
             .unwrap_or(self.resolve_budget.timeout)
-            .min(HARD_TIMEOUT_CEILING);
+            .min(RESOLVE_TIMEOUT_CEILING);
         let memory_limit_bytes = resolver
             .and_then(|r| r.memory_limit_mb)
             .map(|mb| usize::try_from(mb).map_or(usize::MAX, |mb| mb.saturating_mul(1024 * 1024)))
@@ -1663,28 +1784,82 @@ impl PluginManager {
     // 安装 / 卸载 / 启停 / 设置
     // ---------------------------------------------------------------------
 
-    /// 从 zip 字节安装。
+    /// 从 zip 字节安装（本机包：来源记为 `local`，私有来源标记清除）。
     pub async fn install_from_zip(&self, bytes: Vec<u8>) -> Result<String, PluginError> {
-        let outcome = super::install::install_from_zip_with_backup(&self.root, &bytes, |_| Ok(()))?;
-        self.finish_install_outcome(outcome).await
+        self.install_zip_serialized(bytes, |_| Ok(()), PluginOrigin::Local, false)
+            .await
     }
 
     /// 与 [`Self::install_from_zip`] 相同，但在 manifest 校验通过后、替换旧版本前
-    /// 先运行 `check_manifest`（市场安装用它核对包内 manifest 与索引条目一致）。
+    /// 先运行 `check_manifest`（市场安装用它核对包内 manifest 与索引条目一致），来源记为 `market`。
+    ///
+    /// `forbid_private`：公开市场路径声明「不得覆盖私有商店来源的插件」，在持有安装锁时重查
+    /// `plugin.<id>.source`，命中即回滚并返回 [`PluginError::PrivateSource`]（联网前的快速拒绝之外的原子兜底）。
     pub(crate) async fn install_from_zip_checked(
+        &self,
+        bytes: Vec<u8>,
+        forbid_private: bool,
+        check_manifest: impl FnOnce(&super::manifest::PluginManifest) -> Result<(), PluginError>,
+    ) -> Result<String, PluginError> {
+        self.install_zip_serialized(bytes, check_manifest, PluginOrigin::Market, forbid_private)
+            .await
+    }
+
+    /// FluxCloud 私有商店安装：与 [`Self::install_from_zip_checked`] 相同的校验与回滚，
+    /// 成功后记录来源 `private`（与启停状态同一回滚边界）。
+    pub(crate) async fn install_private_checked(
         &self,
         bytes: Vec<u8>,
         check_manifest: impl FnOnce(&super::manifest::PluginManifest) -> Result<(), PluginError>,
     ) -> Result<String, PluginError> {
+        self.install_zip_serialized(bytes, check_manifest, PluginOrigin::Private, false)
+            .await
+    }
+
+    /// 所有 zip 安装的唯一入口：`install_lock` 串行化「落盘 → 来源重查 → 写来源 → 加载」，
+    /// 公开安装与私有安装不可能交错。
+    async fn install_zip_serialized(
+        &self,
+        bytes: Vec<u8>,
+        check_manifest: impl FnOnce(&super::manifest::PluginManifest) -> Result<(), PluginError>,
+        origin: PluginOrigin,
+        forbid_private: bool,
+    ) -> Result<String, PluginError> {
+        let _serial = self.install_lock.lock().await;
         let outcome =
             super::install::install_from_zip_with_backup(&self.root, &bytes, check_manifest)?;
-        self.finish_install_outcome(outcome).await
+        if forbid_private {
+            let identity = outcome.identity().to_string();
+            let refusal = match self.is_private_source(&identity).await {
+                Ok(true) => Some(PluginError::PrivateSource(identity)),
+                Ok(false) => None,
+                Err(error) => Some(error),
+            };
+            if let Some(error) = refusal {
+                self.rollback_install_outcome(&outcome).await;
+                return Err(error);
+            }
+        }
+        self.finish_install_outcome(outcome, origin).await
+    }
+
+    /// 已装插件是否来自私有商店（读 `plugin.<identity>.source`）。
+    pub async fn is_private_source(&self, identity: &str) -> Result<bool, PluginError> {
+        Ok(self
+            .db
+            .get_config(&format!("plugin.{identity}.source"))
+            .await
+            .map_err(|e| PluginError::Runtime(e.to_string()))?
+            .as_deref()
+            == Some(SOURCE_PRIVATE))
     }
 
     /// 从目录安装（不剥壳，path 须直接含 manifest.json）。
     pub async fn install_from_dir(&self, path: &Path) -> Result<String, PluginError> {
+        let _serial = self.install_lock.lock().await;
         let outcome = super::install::install_from_dir_with_backup(&self.root, path)?;
-        self.finish_install_outcome(outcome).await
+        self.finish_install_outcome(outcome, PluginOrigin::Local)
+            .await
     }
 
     /// dev 安装（写 plugin.dev.<identity>=abs(path)，不拷贝）。
@@ -1713,16 +1888,18 @@ impl PluginManager {
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
         let prior = self.capture_install_state(&identity).await?;
         // 启停规则先于 dev 登记落盘：dev 副本加载时已带着最终启停状态。
-        let activated = match self
-            .apply_install_enable_rule(&identity, &manifest.version, &prior)
-            .await
-        {
-            Ok(()) => match self.db.set_config(&dev_key, &abs.to_string_lossy()).await {
-                Ok(()) => self.activate_dev_install(&identity).await,
-                Err(e) => Err(PluginError::Runtime(e.to_string())),
-            },
-            Err(error) => Err(error),
-        };
+        let activated = async {
+            self.apply_install_enable_rule(&identity, &manifest.version, &prior)
+                .await?;
+            // 重新安装（含 dev）即撤销此前的卸载记录；失败时随 `prior` 一并恢复。
+            self.clear_removal_record(&identity).await?;
+            self.db
+                .set_config(&dev_key, &abs.to_string_lossy())
+                .await
+                .map_err(|e| PluginError::Runtime(e.to_string()))?;
+            self.load_and_validate_dev(&identity).await
+        }
+        .await;
         if let Err(error) = activated {
             let rollback = match previous {
                 Some(old) => self.db.set_config(&dev_key, &old).await,
@@ -1740,14 +1917,20 @@ impl PluginManager {
         Ok(identity)
     }
 
-    /// dev 安装的加载 + 校验：dev 副本必须真正加载成功（否则同 identity 的已安装
-    /// 副本会被顶替/保留，而 dev 版未生效却报成功）。
-    async fn activate_dev_install(&self, identity: &str) -> Result<(), PluginError> {
+    /// 安装或重载 dev 副本时，不能由同 identity 的已安装副本代替校验。
+    async fn load_and_validate_dev(&self, identity: &str) -> Result<(), PluginError> {
         self.load_all().await;
         if let Some(error) = self.dev_load_failure(identity).await {
             return Err(error);
         }
-        self.validate_loaded(identity).await
+        let snapshot = self.plugins.read().await.clone();
+        let Some(plugin) = snapshot
+            .iter()
+            .find(|p| p.dev && p.manifest.identity == identity)
+        else {
+            return Err(PluginError::LoadFailed("未找到已加载的开发插件".to_owned()));
+        };
+        self.validate_plugin(plugin).await
     }
 
     /// 本 identity 的 dev 登记对应的加载失败（忽略被 dev 顶替的已安装副本那条
@@ -1758,7 +1941,7 @@ impl PluginManager {
             .await
             .iter()
             .find(|p| p.identity == identity && p.dev_mode)
-            .map(|p| PluginError::LoadFailed(p.error.clone()))
+            .map(|p| p.error.clone())
     }
 
     /// 重新加载一个 dev 插件：重读 manifest 与全部入口源码并做与安装相同的
@@ -1785,11 +1968,7 @@ impl PluginManager {
         if !registered {
             return Err(PluginError::NotDevPlugin(identity.to_string()));
         }
-        self.load_all().await;
-        if let Some(error) = self.dev_load_failure(identity).await {
-            return Err(error);
-        }
-        self.validate_loaded(identity).await?;
+        self.load_and_validate_dev(identity).await?;
         // 仅成功的重载替换了生效代码，失败不递增修订号。
         self.mark_code_replaced(identity).await;
         Ok(())
@@ -1798,8 +1977,9 @@ impl PluginManager {
     async fn finish_install_outcome(
         &self,
         outcome: super::install::InstallOutcome,
+        origin: PluginOrigin,
     ) -> Result<String, PluginError> {
-        let result = self.finish_install_outcome_inner(outcome).await;
+        let result = self.finish_install_outcome_inner(outcome, origin).await;
         self.publish_state().await;
         result
     }
@@ -1807,6 +1987,7 @@ impl PluginManager {
     async fn finish_install_outcome_inner(
         &self,
         outcome: super::install::InstallOutcome,
+        origin: PluginOrigin,
     ) -> Result<String, PluginError> {
         let identity = outcome.identity().to_string();
         let previous_version = self.installed_version(&identity).await;
@@ -1824,7 +2005,12 @@ impl PluginManager {
                 return Err(error);
             }
         };
-        if let Err(error) = self.finish_install(&identity, &new_version, &prior).await {
+        // 来源标记、卸载记录与启停状态同属安装前快照：任一步失败都连同目录一起回滚。
+        let finished = match self.write_install_record(&identity, origin).await {
+            Ok(()) => self.finish_install(&identity, &new_version, &prior).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = finished {
             // 升级失败恢复旧目录；新装失败只删本次新建的目录。设置/KV 与同 identity
             // 的 dev 登记不是这次安装写的，绝不能清；启停相关键恢复到安装前的值。
             self.restore_install_state(&identity, &prior).await;
@@ -1845,7 +2031,12 @@ impl PluginManager {
                 new_version.clone(),
                 format!("{previous} -> {new_version}"),
             ),
-            _ => self.audit_event(&identity, "install", new_version, ""),
+            _ => self.audit_event(
+                &identity,
+                "install",
+                new_version,
+                origin.source_marker().unwrap_or(""),
+            ),
         }
         Ok(identity)
     }
@@ -1858,7 +2049,7 @@ impl PluginManager {
         self.load_all().await;
     }
 
-    /// 读取安装前的启停相关 config 键，供安装失败时原样恢复。
+    /// 读取安装前的启停 / 来源相关 config 键，供安装失败时原样恢复。
     async fn capture_install_state(&self, identity: &str) -> Result<InstallState, PluginError> {
         let get = |suffix: &'static str| {
             let key = format!("plugin.{identity}.{suffix}");
@@ -1873,17 +2064,32 @@ impl PluginManager {
             enabled: get("enabled").await?,
             disabled_reason: get("disabled_reason").await?,
             revoked_version: get("revoked_version").await?,
+            source: get("source").await?,
+            origin: get("origin").await?,
+            removed_at: self
+                .db
+                .get_config(&removal_key(identity))
+                .await
+                .map_err(|e| PluginError::Runtime(e.to_string()))?,
         })
     }
 
     /// 把 [`Self::capture_install_state`] 抓到的值写回（缺失的键删除）。
     async fn restore_install_state(&self, identity: &str, prior: &InstallState) {
-        for (suffix, value) in [
-            ("enabled", &prior.enabled),
-            ("disabled_reason", &prior.disabled_reason),
-            ("revoked_version", &prior.revoked_version),
+        for (key, value) in [
+            (format!("plugin.{identity}.enabled"), &prior.enabled),
+            (
+                format!("plugin.{identity}.disabled_reason"),
+                &prior.disabled_reason,
+            ),
+            (
+                format!("plugin.{identity}.revoked_version"),
+                &prior.revoked_version,
+            ),
+            (format!("plugin.{identity}.source"), &prior.source),
+            (format!("plugin.{identity}.origin"), &prior.origin),
+            (removal_key(identity), &prior.removed_at),
         ] {
-            let key = format!("plugin.{identity}.{suffix}");
             let result = match value {
                 Some(value) => self.db.set_config(&key, value).await,
                 None => self.db.delete_config(&key).await,
@@ -1892,6 +2098,34 @@ impl PluginManager {
                 crate::logger::report_error("plugin", "restore_install_state", &error);
             }
         }
+    }
+
+    /// 写入安装渠道并撤销卸载记录：`plugin.<identity>.source`（仅私有商店有值，其余清除）、
+    /// `plugin.<identity>.origin`，以及 `plugin_removed.<identity>`。来源始终反映最近一次安装的渠道。
+    async fn write_install_record(
+        &self,
+        identity: &str,
+        origin: PluginOrigin,
+    ) -> Result<(), PluginError> {
+        let source_key = format!("plugin.{identity}.source");
+        match origin.source_marker() {
+            Some(source) => self.db.set_config(&source_key, source).await,
+            None => self.db.delete_config(&source_key).await,
+        }
+        .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        self.db
+            .set_config(&format!("plugin.{identity}.origin"), origin.as_str())
+            .await
+            .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        self.clear_removal_record(identity).await
+    }
+
+    /// 清除 `plugin_removed.<identity>`（重新安装后插件不再处于「已卸载」状态）。
+    async fn clear_removal_record(&self, identity: &str) -> Result<(), PluginError> {
+        self.db
+            .delete_config(&removal_key(identity))
+            .await
+            .map_err(|e| PluginError::Runtime(e.to_string()))
     }
 
     /// 安装共同后续：enabled 规则（按新包版本，先于加载写入）+ 整表重载 + compile 校验。
@@ -1906,9 +2140,7 @@ impl PluginManager {
     ) -> Result<(), PluginError> {
         self.apply_install_enable_rule(identity, new_version, prior)
             .await?;
-        // 整表重载后做 compile / pattern 校验；失败由调用方回滚。
-        self.load_all().await;
-        self.validate_loaded(identity).await
+        self.load_plugins(Some(&self.root.join(identity))).await
     }
 
     /// 安装（含 dev 安装）的启停写入规则，必须在加载新代码之前调用：
@@ -1939,14 +2171,8 @@ impl PluginManager {
         Ok(())
     }
 
-    /// 对当前快照中的插件做 compile / pattern 校验（不改任何状态）。
-    async fn validate_loaded(&self, identity: &str) -> Result<(), PluginError> {
-        let snapshot = self.plugins.read().await.clone();
-        let Some(p) = snapshot.iter().find(|p| p.manifest.identity == identity) else {
-            return Err(PluginError::ManifestInvalid(
-                "安装后未能加载插件（校验失败或版本门槛不满足）".to_string(),
-            ));
-        };
+    /// 对扫描得到的具体插件副本做 compile / pattern 校验。
+    async fn validate_plugin(&self, p: &LoadedPlugin) -> Result<(), PluginError> {
         for src in [
             p.resolver_source().await,
             p.hooks_source().await,
@@ -1980,6 +2206,9 @@ impl PluginManager {
     /// 凭据清理只挂在这里（用户主动卸载），不挂在 [`Self::purge`] 本身（M-4）。
     /// 安装失败的回滚不走 purge（只回退本次写入的目录/dev 登记），避免误删同
     /// identity 已有插件的目录、设置与凭据。
+    ///
+    /// 卸载成功后留下删除记录 `plugin_removed.<identity>`（见 [`Self::removals`]），重新安装时清除；
+    /// 安装失败的回滚不经此路径，不会留下记录。
     pub async fn uninstall(&self, identity: &str) -> Result<(), PluginError> {
         let result = self.uninstall_inner(identity).await;
         self.publish_state().await;
@@ -1992,7 +2221,23 @@ impl PluginManager {
             .clear_tasks_resolver(identity)
             .await
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
-        self.purge(identity).await?;
+        // 先写删除记录再清理：云同步看到插件从列表消失时，记录必已存在（读取顺序：先 list 后
+        // removals）。非法 identity 不可能是同步成员，不写记录（也避免拼出畸形 config 键）。
+        let prior_removal = if is_valid_identity(identity) {
+            Some(self.record_removal(identity).await?)
+        } else {
+            None
+        };
+        if let Err(error) = self.purge(identity).await {
+            // 目录仍在（或仍有残留副本）= 卸载没有生效，不能留下「用户卸载过」的事实；
+            // 插件已从快照消失（仅配置清理失败）= 卸载实际生效，记录保留。
+            if let Some(prior) = &prior_removal
+                && self.is_listed(identity).await
+            {
+                self.restore_removal(identity, prior.as_deref()).await;
+            }
+            return Err(error);
+        }
         // purge 的 `load_all` 之后快照已不含该插件，路由不会再选中它；但第一次清理与
         // 快照替换之间创建的任务可能已绑定到它，这里补清一次使绑定闭合。
         // `resolver_choice_pending=1` 的任务仍被 `clear_tasks_resolver` 跳过：它们尚未
@@ -2016,6 +2261,76 @@ impl PluginManager {
         }
         self.audit_event(identity, "uninstall", uninstalled_version, "");
         Ok(())
+    }
+
+    /// 写入卸载记录（`plugin_removed.<identity>` = 当前 unix 毫秒），返回写入前的值供回滚。
+    async fn record_removal(&self, identity: &str) -> Result<Option<String>, PluginError> {
+        let key = removal_key(identity);
+        let prior = self
+            .db
+            .get_config(&key)
+            .await
+            .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        self.db
+            .set_config(&key, &unix_ms_now().to_string())
+            .await
+            .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        Ok(prior)
+    }
+
+    /// 该 identity 当前是否出现在插件列表里（已加载或加载失败，含 dev 副本）。
+    async fn is_listed(&self, identity: &str) -> bool {
+        self.plugins
+            .read()
+            .await
+            .iter()
+            .any(|p| p.manifest.identity == identity)
+            || self
+                .failed_plugins
+                .read()
+                .await
+                .iter()
+                .any(|p| p.identity == identity)
+    }
+
+    /// 把卸载记录恢复到 [`Self::record_removal`] 之前的值（缺失则删除）。
+    async fn restore_removal(&self, identity: &str, prior: Option<&str>) {
+        let key = removal_key(identity);
+        let result = match prior {
+            Some(value) => self.db.set_config(&key, value).await,
+            None => self.db.delete_config(&key).await,
+        };
+        if let Err(error) = result {
+            crate::logger::report_error("plugin", "restore_removal_record", &error);
+        }
+    }
+
+    /// 用户 / 同步执行过的卸载：identity → 卸载时刻（unix 毫秒）。
+    ///
+    /// 记录由 [`Self::uninstall`] 写入、重新安装时清除，且不属于 `plugin.<identity>.` 命名空间，
+    /// 卸载清理不会带走它。插件从列表消失却没有记录（目录丢失、被杀软隔离）不算卸载。
+    /// 读取库失败向上返回，不能当作「没有记录」。
+    pub async fn removals(&self) -> Result<BTreeMap<String, i64>, PluginError> {
+        let rows = self
+            .db
+            .list_config_with_prefix(REMOVAL_KEY_PREFIX)
+            .await
+            .map_err(|e| PluginError::Runtime(e.to_string()))?;
+        let mut removals = BTreeMap::new();
+        for (key, value) in rows {
+            let Some(identity) = key.strip_prefix(REMOVAL_KEY_PREFIX) else {
+                continue;
+            };
+            match value.parse::<i64>() {
+                Ok(removed_at) => {
+                    removals.insert(identity.to_owned(), removed_at);
+                }
+                Err(error) => {
+                    log_info!("[plugin] 忽略损坏的卸载记录 {key}: {error}");
+                }
+            }
+        }
+        Ok(removals)
     }
 
     /// 删目录 + 清 `plugin.<identity>.` 前缀全部 config 键 + 重载。仅供
@@ -2215,26 +2530,101 @@ impl PluginManager {
             .and_then(|p| p.manifest.as_ref().map(|m| m.version.clone()))
     }
 
+    /// `list()` 展示用的来源标记；dev 副本恒为空，读取失败按公开来源展示并记录。
+    async fn listed_source(&self, identity: &str, dev: bool) -> String {
+        if dev {
+            return String::new();
+        }
+        match self.is_private_source(identity).await {
+            Ok(true) => SOURCE_PRIVATE.to_string(),
+            Ok(false) => String::new(),
+            Err(error) => {
+                crate::logger::report_error("plugin", "read_install_source", &error);
+                String::new()
+            }
+        }
+    }
+
+    /// `list()` 展示用的安装来源：dev 副本恒为 `dev`；私有来源标记优先（旧私有安装没有 origin 键）；
+    /// 其余读 `plugin.<identity>.origin`，没有记录的旧安装为 `legacy`。读取失败按 `legacy` 展示并记录。
+    async fn listed_origin(&self, identity: &str, dev: bool, source: &str) -> PluginOrigin {
+        if dev {
+            return PluginOrigin::Dev;
+        }
+        if source == SOURCE_PRIVATE {
+            return PluginOrigin::Private;
+        }
+        match self
+            .db
+            .get_config(&format!("plugin.{identity}.origin"))
+            .await
+        {
+            Ok(value) => value
+                .as_deref()
+                .and_then(PluginOrigin::parse_installed)
+                .unwrap_or(PluginOrigin::Legacy),
+            Err(error) => {
+                crate::logger::report_error("plugin", "read_install_origin", &error);
+                PluginOrigin::Legacy
+            }
+        }
+    }
+
     /// 按市场索引撤回已装插件：(identity, version) 命中即禁用（Revoked）并记录 revoked_version；
     /// 已记录但不再命中的只清除 revoked_version（保持禁用，由用户手动启用）。返回是否有变化。
+    /// 来源为私有商店的插件不在此列（它们的撤回只由 [`Self::apply_private_revocations`] 处理）。
     pub async fn apply_market_revocations(
         &self,
         revoked: &std::collections::HashSet<(String, String)>,
     ) -> Result<bool, PluginError> {
+        self.apply_revocations(revoked, false, None).await
+    }
+
+    /// 按 FluxCloud 私有目录的撤回清单禁用**来源为私有商店**的已装插件，语义同公开撤回
+    /// （`Revoked` 禁用、`revoked_version`、`PluginAutoDisabled`，被撤回版本不可再启用）。
+    ///
+    /// `scope` 是云端声明的「该账号曾有授权的插件集合」，只有它存在时清单才是该集合内插件的
+    /// **权威全集**，此时才允许解封：来源私有、`identity ∈ scope`、因私有撤回被封锁且记录的
+    /// `(identity, revoked_version) ∉ revoked` 的插件被解除封锁（运营已把 malicious 改回）。
+    /// 解封只清除 `revoked_version` 与 `Revoked` 标记：撤回会覆盖用户先前的启停原因，无法区分
+    /// 「撤回前是手动禁用」，所以保守地保持禁用（原因改为 `Manual`），由用户手动启用。
+    /// `scope = None`（旧版云端不下发）或插件在 scope 之外（例如换号登录）一律不解封，只增不清。
+    pub async fn apply_private_revocations(
+        &self,
+        revoked: &std::collections::HashSet<(String, String)>,
+        scope: Option<&std::collections::HashSet<String>>,
+    ) -> Result<bool, PluginError> {
+        self.apply_revocations(revoked, true, scope).await
+    }
+
+    /// `private` 选定作用的来源范围：`false` = 非私有来源（公开 / 本机包 / 旧版），`true` = 私有商店。
+    async fn apply_revocations(
+        &self,
+        revoked: &std::collections::HashSet<(String, String)>,
+        private: bool,
+        scope: Option<&std::collections::HashSet<String>>,
+    ) -> Result<bool, PluginError> {
         let loaded = self.plugins.read().await.clone();
         let failed = self.failed_plugins.read().await.clone();
-        let mut targets: Vec<(String, String)> = Vec::new();
+        let mut candidates: Vec<(String, String)> = Vec::new();
         for p in loaded.iter().filter(|p| !p.dev) {
-            targets.push((p.manifest.identity.clone(), p.manifest.version.clone()));
+            candidates.push((p.manifest.identity.clone(), p.manifest.version.clone()));
         }
         for p in failed.iter().filter(|p| !p.dev_mode) {
             if let Some(manifest) = &p.manifest {
-                targets.push((p.identity.clone(), manifest.version.clone()));
+                candidates.push((p.identity.clone(), manifest.version.clone()));
+            }
+        }
+        let mut targets: Vec<(String, String)> = Vec::with_capacity(candidates.len());
+        for (identity, version) in candidates {
+            if self.is_private_source(&identity).await? == private {
+                targets.push((identity, version));
             }
         }
 
         let mut newly_revoked: Vec<(String, String)> = Vec::new();
         let mut changed = false;
+        let mut lifted: Vec<(String, String)> = Vec::new();
         for (identity, version) in targets {
             let key = format!("plugin.{identity}.revoked_version");
             let recorded = self
@@ -2264,11 +2654,29 @@ impl PluginManager {
                     .map_err(|e| PluginError::Runtime(e.to_string()))?;
                 newly_revoked.push((identity, version));
                 changed = true;
-            } else if recorded.is_some() {
+            } else if !private && recorded.is_some() {
                 self.db
                     .delete_config(&key)
                     .await
                     .map_err(|e| PluginError::Runtime(e.to_string()))?;
+                changed = true;
+            } else if private
+                && let Some(recorded) = recorded
+                && scope.is_some_and(|scope| scope.contains(&identity))
+                && !revoked.contains(&(identity.clone(), recorded.clone()))
+            {
+                // 先降级为手动禁用、后清标记：中途失败时标记仍在，下一轮同步会重试；
+                // 标记已清而原因仍是 Revoked 的状态不会由本路径产生。
+                let (_, reason) = self.plugin_state(&identity).await;
+                if reason == DisabledReason::Revoked {
+                    self.write_enabled(&identity, false, DisabledReason::Manual)
+                        .await?;
+                }
+                self.db
+                    .delete_config(&key)
+                    .await
+                    .map_err(|e| PluginError::Runtime(e.to_string()))?;
+                lifted.push((identity, recorded));
                 changed = true;
             }
         }
@@ -2278,12 +2686,32 @@ impl PluginManager {
             self.publish_state().await;
         }
         for (identity, version) in newly_revoked {
-            self.audit_event(&identity, "revoked", version, "market revocation");
+            self.audit_event(
+                &identity,
+                "revoked",
+                version,
+                if private {
+                    "private revocation"
+                } else {
+                    "market revocation"
+                },
+            );
             self.sink.emit(EngineEvent::PluginAutoDisabled {
                 identity: identity.clone(),
                 reason: DisabledReason::Revoked.as_str().to_string(),
             });
-            log_info!("[plugin] {identity} 已被插件市场撤回，已自动禁用");
+            log_info!(
+                "[plugin] {identity} 已被{}撤回，已自动禁用",
+                if private {
+                    "私有商店"
+                } else {
+                    "插件市场"
+                }
+            );
+        }
+        for (identity, version) in lifted {
+            self.audit_event(&identity, "unrevoked", version, "private revocation lifted");
+            log_info!("[plugin] {identity} 的私有商店撤回已解除，保持禁用，可手动启用");
         }
         Ok(changed)
     }
@@ -2308,7 +2736,7 @@ impl PluginManager {
     }
 
     /// 熔断：自动禁用 + emit 事件。
-    async fn trip_circuit_breaker(&self, identity: &str) {
+    async fn trip_circuit_breaker(&self, identity: &str, trigger: &PluginError) {
         if let Err(error) = self
             .write_enabled(identity, false, DisabledReason::CircuitBreaker)
             .await
@@ -2322,8 +2750,8 @@ impl PluginManager {
             identity: identity.to_string(),
             reason: DisabledReason::CircuitBreaker.as_str().to_string(),
         });
-        log_info!("[plugin] {identity} 连续超时，已自动熔断禁用");
-        self.audit_event(identity, "breaker", "", "consecutive timeouts");
+        tracing::warn!(identity, %trigger, "plugin disabled by circuit breaker");
+        self.audit_event(identity, "breaker", "", "consecutive execution limits");
     }
 
     /// 批量设置，all-or-nothing。
@@ -2332,29 +2760,73 @@ impl PluginManager {
         identity: &str,
         entries: &[(String, String)],
     ) -> Result<(), PluginError> {
-        let manifest = {
-            let snapshot = self.plugins.read().await.clone();
-            snapshot
-                .iter()
-                .find(|p| p.manifest.identity == identity)
-                .map(|p| p.manifest.clone())
-        };
-        let Some(manifest) = manifest else {
-            return Err(PluginError::Runtime(format!("插件 {identity} 未找到")));
-        };
+        let manifest = self.manifest_of(identity).await?;
         // 全量校验（任一失败即整体拒绝，不写任何键）。
         for (key, value) in entries {
-            let field = manifest.settings.iter().find(|f| &f.key == key);
-            let Some(field) = field else {
-                return Err(PluginError::InvalidSetting {
-                    key: key.clone(),
-                    message: format!("未知设置项 '{key}'"),
-                });
-            };
-            self.validate_value(field, value)?;
+            self.validate_entry(&manifest, key, value)?;
         }
-        let values = entries
+        self.persist_settings(identity, entries).await
+    }
+
+    /// 宽松批量设置：逐键校验，写入合法键，被拒的键以 `(key, message)` 返回（顺序同 `entries`）。
+    ///
+    /// 校验与 [`Self::update_settings`] 同源（[`Self::validate_entry`]）；本机 manifest 不认识的键
+    /// 也算被拒。插件未加载时整体失败；全部被拒时不写库、不广播。
+    pub async fn update_settings_lenient(
+        &self,
+        identity: &str,
+        entries: &[(String, String)],
+    ) -> Result<Vec<(String, String)>, PluginError> {
+        let manifest = self.manifest_of(identity).await?;
+        let mut accepted = Vec::with_capacity(entries.len());
+        let mut rejected = Vec::new();
+        for entry in entries {
+            match self.validate_entry(&manifest, &entry.0, &entry.1) {
+                Ok(()) => accepted.push(entry),
+                Err(PluginError::InvalidSetting { key, message }) => rejected.push((key, message)),
+                Err(other) => return Err(other),
+            }
+        }
+        if !accepted.is_empty() {
+            self.persist_settings(identity, accepted).await?;
+        }
+        Ok(rejected)
+    }
+
+    /// 已加载插件的 manifest 快照。
+    async fn manifest_of(&self, identity: &str) -> Result<PluginManifest, PluginError> {
+        let snapshot = self.plugins.read().await.clone();
+        snapshot
             .iter()
+            .find(|p| p.manifest.identity == identity)
+            .map(|p| p.manifest.clone())
+            .ok_or_else(|| PluginError::Runtime(format!("插件 {identity} 未找到")))
+    }
+
+    /// 单键校验：键必须在 manifest 中声明，值通过 [`Self::validate_value`]。
+    fn validate_entry(
+        &self,
+        manifest: &PluginManifest,
+        key: &str,
+        value: &str,
+    ) -> Result<(), PluginError> {
+        let Some(field) = manifest.settings.iter().find(|f| f.key == key) else {
+            return Err(PluginError::InvalidSetting {
+                key: key.to_owned(),
+                message: format!("未知设置项 '{key}'"),
+            });
+        };
+        self.validate_value(field, value)
+    }
+
+    /// 把已校验的设置项原子写库，并推送给在运行的宿主、广播新状态。
+    async fn persist_settings<'a>(
+        &self,
+        identity: &str,
+        entries: impl IntoIterator<Item = &'a (String, String)>,
+    ) -> Result<(), PluginError> {
+        let values: BTreeMap<String, String> = entries
+            .into_iter()
             .map(|(key, value)| (format!("plugin.{identity}.setting.{key}"), value.clone()))
             .collect();
         self.db
@@ -2426,6 +2898,10 @@ impl PluginManager {
         for p in snapshot.iter() {
             let values = self.load_setting_values(&p.manifest.identity).await;
             let loaded_pending = self.pending_for(&p.manifest).await;
+            let source = self.listed_source(&p.manifest.identity, p.dev).await;
+            let origin = self
+                .listed_origin(&p.manifest.identity, p.dev, &source)
+                .await;
             out.push(PluginInfo {
                 identity: p.manifest.identity.clone(),
                 name: p.manifest.name.clone(),
@@ -2452,7 +2928,7 @@ impl PluginManager {
                     .map(|r| r.match_decl.urls.clone())
                     .unwrap_or_default(),
                 load_status: PluginLoadStatus::Loaded.as_str().to_string(),
-                load_error: String::new(),
+                load_detail: None,
                 contributions: p.manifest.contributes.clone().unwrap_or_default(),
                 view_icons: p.view_icons.clone(),
                 has_main: p.manifest.main.is_some(),
@@ -2462,6 +2938,8 @@ impl PluginManager {
                 consent_pending_hosts: loaded_pending.1,
                 package_revision: self.package_revisions.get(&p.manifest.identity),
                 package_dir: Some(p.dir.to_string_lossy().into_owned()),
+                source,
+                origin: origin.as_str().to_owned(),
             });
         }
         for p in failed_snapshot.iter() {
@@ -2511,6 +2989,8 @@ impl PluginManager {
                 Some(manifest) => self.pending_for(manifest).await,
                 None => (Vec::new(), Vec::new()),
             };
+            let source = self.listed_source(&p.identity, p.dev_mode).await;
+            let origin = self.listed_origin(&p.identity, p.dev_mode, &source).await;
             out.push(PluginInfo {
                 identity: p.identity.clone(),
                 name,
@@ -2532,7 +3012,10 @@ impl PluginManager {
                     .map(|r| r.match_decl.urls.clone())
                     .unwrap_or_default(),
                 load_status: PluginLoadStatus::Failed.as_str().to_string(),
-                load_error: truncate_load_error(&p.error),
+                load_detail: Some(
+                    PluginFailureDiagnostic::from_error(&p.error)
+                        .unwrap_or(PluginFailureDiagnostic::LoadFailed),
+                ),
                 contributions: super::manifest::ContributesDecl::default(),
                 view_icons: Vec::new(),
                 has_main: false,
@@ -2550,6 +3033,8 @@ impl PluginManager {
                 consent_pending_hosts: failed_pending.1,
                 package_revision: self.package_revisions.get(&p.identity),
                 package_dir: None,
+                source,
+                origin: origin.as_str().to_owned(),
             });
         }
         out.sort_by(|a, b| a.identity.cmp(&b.identity));
@@ -2661,8 +3146,10 @@ fn dedup_plugins_by_identity(
                     dir: displaced.dir.clone().into_boxed_path(),
                     manifest: Some(Box::new(displaced.manifest.clone())),
                     dev_mode: displaced.dev,
-                    error: "identity 重复：与另一已加载插件冲突，可在此卸载清理残留目录/配置"
-                        .to_string(),
+                    error: PluginError::LoadFailed(
+                        "identity 重复：与另一已加载插件冲突，可在此卸载清理残留目录/配置"
+                            .to_owned(),
+                    ),
                 });
             }
             None => {
@@ -2680,16 +3167,18 @@ fn identity_from_dev_key(key: &str) -> &str {
 
 /// 读取 manifest 声明的入口脚本（相对插件目录）。未声明返回 `None`；缺失与不可读都
 /// 以点名该文件的消息报告，供加载期判定失败。
-async fn read_entry(dir: &Path, rel: Option<&str>) -> Result<Option<String>, String> {
+async fn read_entry(dir: &Path, rel: Option<&str>) -> Result<Option<String>, PluginError> {
     let Some(rel) = rel else {
         return Ok(None);
     };
     match tokio::fs::read_to_string(dir.join(rel)).await {
         Ok(source) => Ok(Some(source)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err(format!("包内缺少文件 '{rel}'"))
+            Err(PluginError::LoadFailed(format!("包内缺少文件 '{rel}'")))
         }
-        Err(error) => Err(format!("读取入口文件 '{rel}' 失败: {error}")),
+        Err(error) => Err(PluginError::LoadFailed(format!(
+            "读取入口文件 '{rel}' 失败: {error}"
+        ))),
     }
 }
 
@@ -2701,27 +3190,6 @@ fn failure_identity(dir: &Path, identity_hint: Option<&str>) -> String {
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| "unknown".to_string())
-}
-
-/// `FailedPlugin.error` 的可读渲染上限（671#9）：来源之一是
-/// `manifest.validate()` 的错误文本，会原样插值插件可控的 manifest 字符串
-/// （identity/version/icon 路径等，见 `manifest.rs` 的 `ManifestInvalid`
-/// 消息），未经任何长度上限就会随每次插件列表刷新原样进入 `PluginInfo` /
-/// REST `PluginDto` 并被客户端逐字渲染。截断只在这一处生效——
-/// `list()` 是 `FailedPlugin.error` 唯一的对外读出口。
-const MAX_LOAD_ERROR_LEN: usize = 1024;
-
-fn truncate_load_error(error: &str) -> String {
-    if error.len() <= MAX_LOAD_ERROR_LEN {
-        return error.to_string();
-    }
-    let mut end = MAX_LOAD_ERROR_LEN;
-    while end > 0 && !error.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut truncated = error[..end].to_string();
-    truncated.push('…');
-    truncated
 }
 
 /// 取字段生效值：config 存值 → manifest default → None。
@@ -2868,6 +3336,7 @@ fn validate_subscription_item(item: SubscriptionOutputItem) -> Result<ParsedItem
         resolver_item: item.resolver_item,
         enclosure_length: item.enclosure_length,
         pub_date: item.pub_date,
+        image_urls: Vec::new(),
     })
 }
 
@@ -4418,7 +4887,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn circuit_breaker_trip_publishes_disabled_state_before_notice() {
         let (manager, sink, _root) = revoke_fixture().await;
-        manager.trip_circuit_breaker(REVOKE_ID).await;
+        manager
+            .trip_circuit_breaker(REVOKE_ID, &PluginError::Timeout)
+            .await;
 
         let events = sink.0.lock().unwrap();
         let changed_at = events
@@ -4539,7 +5010,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_upgrade_restores_breaker_state() {
         let (manager, _sink, root) = revoke_fixture().await;
-        manager.trip_circuit_breaker(REVOKE_ID).await;
+        manager
+            .trip_circuit_breaker(REVOKE_ID, &PluginError::Timeout)
+            .await;
 
         // 新版本声明了不存在的 resolver 入口 → 加载失败 → 安装回滚。
         let src = root.join(".bad-src");

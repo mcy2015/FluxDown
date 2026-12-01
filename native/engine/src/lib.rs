@@ -21,6 +21,9 @@ pub mod bt_guard;
 /// 本机文件做种：为磁盘上已有的文件 / 文件夹生成或匹配种子并登记为做种任务。
 #[cfg(feature = "bt")]
 pub mod bt_local_seed;
+/// BT 任务数据搬移（`daemon.task.moveStorage`）：落盘动作与中断恢复日志。
+#[cfg(feature = "bt")]
+pub mod bt_move;
 /// BT 部分选择做种的 parts 边车（选中文件路径映射 + 跨文件边界字节）。
 #[cfg(feature = "bt")]
 pub mod bt_partfile;
@@ -32,6 +35,9 @@ pub mod bt_sparse;
 /// BT 任务运行时状态：peer 列表与 tracker 状态（tracker 状态经 tracing 旁路采集）。
 #[cfg(feature = "bt")]
 pub mod bt_status;
+/// BT 任务的逐文件状态：优先级 / 重命名表的落库格式、改动校验与「文件」页的行。
+#[cfg(feature = "bt")]
+pub mod bt_task_files;
 /// 已完成 BT 任务的完整性校验（按 piece 表重哈希落盘数据）。
 #[cfg(feature = "bt")]
 pub mod bt_verify;
@@ -55,6 +61,8 @@ pub mod ed2k;
 pub mod egress;
 pub mod events;
 pub mod file_exists;
+/// 已完成任务落盘文件的哈希（按需计算 / 下载完成后自动计算）。
+pub mod file_hash;
 pub mod ftp_downloader;
 /// IP → 国家（peer 国旗）：最小 MaxMind DB 读取器 + DB-IP 国家库按月下载。
 #[cfg(feature = "bt")]
@@ -66,6 +74,8 @@ pub mod intercept;
 pub mod logger;
 /// 下载来源标记（Windows Zone.Identifier / macOS quarantine）。
 pub mod mark_of_the_web;
+/// 按本机有效内存（物理内存与 cgroup 限额取小）分档的缓冲预算。
+pub(crate) mod mem_budget;
 pub mod meta_prober;
 pub mod model;
 /// 多网卡聚合下载：网卡枚举、链路规划与出口绑定。
@@ -74,6 +84,10 @@ pub mod multi_nic;
 pub mod naming;
 /// 网络传输失败的类型化分类（换路 / 自动重试的唯一判据，平台与语言无关）。
 pub mod net_failure;
+/// 本机网卡事实：类型、链路速率、MTU、默认路由与 DNS 服务器（网络诊断用，不含地址）。
+pub mod net_iface;
+/// 按真实下载出口测量来源吞吐（网络诊断用，数据读入内存即丢弃）。
+pub mod net_probe;
 pub(crate) mod output;
 /// 系统 PAC：脚本获取与缓存、按下载链接决策、失败代理记忆。
 pub(crate) mod pac;
@@ -88,11 +102,13 @@ pub(crate) mod path_scheduler;
 #[cfg(feature = "plugins")]
 pub mod plugin;
 mod proc;
+pub mod protocol_proxy;
 pub mod proxy_config;
 /// 站点代理规则：规则模型、严格校验、逐请求匹配与「测试网址」解释。
 pub mod proxy_rules;
 /// 排队顺序的增量发布（稳定排序键 + 差异计算）。
 pub mod queue_order;
+pub mod raster;
 /// `ProxyMode::Auto` 各路径单连接速率的跨重启折扣先验。
 pub mod route_health;
 /// RSS 订阅自动下载（feed 轮询 → 规则过滤 → 建任务）。
@@ -104,19 +120,31 @@ pub mod segment_coordinator;
 pub mod selection;
 /// 站点 HTTP Basic 认证凭据（per-host 保存 + 建任务时自动套用）。
 pub mod site_auth;
+/// Host-local default HTTP headers for download requests.
+pub mod site_request_headers;
 /// 任务整个下载期的速度曲线与统计（持久化，任务完成后可回看）。
 pub mod speed_history;
 pub mod speed_limiter;
+/// 界面速度的统一口径（固定窗口 + EMA），下载与 BT 上传共用。
+pub(crate) mod speed_meter;
 /// 通用订阅 provider 接口（RSS 与插件订阅共用）。
 pub mod subscription;
 pub mod task_activity;
+/// Unified task editing and write-only credential references.
+pub mod task_edit;
+/// 按任务登记的只读后台作业（同一任务同类作业唯一、可取消）。
+pub(crate) mod task_jobs;
 mod temp_file_guard;
 /// `thunder://` 链接解析（迅雷专有 base64 封装：`AA<真实地址>ZZ`）。
 pub mod thunder;
+/// 进程共享的 rustls 客户端配置（根证书库全进程一份）。
+pub(crate) mod tls;
 /// BT tracker 列表订阅。仅 `bt` feature 下编译。
 #[cfg(feature = "bt")]
 pub mod tracker_subscription;
 pub mod transfer_activity;
+/// 流式 MPEG-TS → MP4 重封装（HLS 收尾的 ffmpeg 兜底；内存占用与文件体积无关）。
+pub(crate) mod ts_remux;
 /// 用户主目录下的系统标准目录（下载目录：Windows 已知文件夹 / XDG user-dirs）。
 pub mod user_dirs;
 
@@ -318,6 +346,7 @@ impl Engine {
         // 播种内置队列（main 主队列 / later 稍后下载，幂等）并迁移存量
         // 空 queue_id 任务——必须先于宿主的 `manager.load_queues()`。
         db.seed_builtin_queues().await?;
+        download_manager::recover_pending_file_clears(&db).await?;
         // 组 GC：清理无成员的孤儿组行（重启后一次性清理；无事件——首次
         // send_all_groups 由宿主主动调用触发，此处不广播）。
         if let Err(error) = db.gc_empty_groups().await {
@@ -333,7 +362,6 @@ impl Engine {
             config.max_concurrent,
             data_dir.clone(),
         );
-        #[cfg_attr(not(feature = "plugins"), allow(unused_mut))]
         let mut manager = DownloadManager::new(
             db.clone(),
             DownloadManagerConfig {
@@ -350,6 +378,15 @@ impl Engine {
             sink.clone(),
             selector.clone(),
         )?;
+        manager.set_protocol_proxies(&db.get_all_config().await?);
+        if let Some(raw) = db.get_config(site_request_headers::KEY).await? {
+            match site_request_headers::SiteRequestHeaders::parse(&raw) {
+                Ok(rules) => manager.set_site_request_headers(rules),
+                Err(error) => {
+                    logger::log_info!("[engine] Invalid site request header rules: {error}");
+                }
+            }
+        }
         // 组装并注入插件管理器（feature 关时整块不编译，下载主链路零变化）。
         #[cfg(feature = "plugins")]
         {
@@ -563,8 +600,9 @@ impl EventSink for NoopSink {
 ///
 /// `select_hls_quality` 返回带宽最高的变体索引(与
 /// `hls_downloader`/`dash_downloader` 内部 `auto_select_best` 的既有语义
-/// 一致);`select_bt_files` 返回空 vec —— 复用 `bt_downloader.rs` 现状
-/// "空 vec = 下载全部文件"的既有语义,不引入新含义。
+/// 一致);`select_bt_files` 返回空 [`selection::BtFileChoice`] —— 复用
+/// `bt_downloader.rs` 现状"空 indices = 下载全部文件"的既有语义,不引入新含义。
+/// `save_dir` 为 `None` 表示沿用任务当前目录。
 ///
 /// `provide_hls_selection`/`provide_bt_selection` 是空操作:没有调用方在
 /// 等待,投递答案无事可做。
@@ -574,12 +612,15 @@ impl EventSink for NoopSink {
 /// ```
 /// # async fn run() {
 /// use fluxdown_engine::NoopSelection;
-/// use fluxdown_engine::selection::{HostSelection, SelectionOutcome};
+/// use fluxdown_engine::selection::{BtFileChoice, HostSelection, SelectionOutcome};
 /// use std::time::Duration;
 ///
 /// let selector = NoopSelection;
-/// let outcome = selector.select_bt_files("task1", &[], None).await;
-/// assert_eq!(outcome, SelectionOutcome::NoSelectorConfigured(vec![]));
+/// let outcome = selector.select_bt_files("task1", &[], "", None).await;
+/// assert_eq!(
+///     outcome,
+///     SelectionOutcome::NoSelectorConfigured(BtFileChoice::default())
+/// );
 /// # }
 /// ```
 pub struct NoopSelection;
@@ -605,9 +646,10 @@ impl HostSelection for NoopSelection {
         &self,
         _task_id: &str,
         _files: &[BtFileEntry],
+        _save_dir: &str,
         _timeout: Option<Duration>,
-    ) -> SelectionOutcome<Vec<i32>> {
-        SelectionOutcome::NoSelectorConfigured(Vec::new())
+    ) -> SelectionOutcome<selection::BtFileChoice> {
+        SelectionOutcome::NoSelectorConfigured(selection::BtFileChoice::default())
     }
     async fn select_resolve_variant(
         &self,

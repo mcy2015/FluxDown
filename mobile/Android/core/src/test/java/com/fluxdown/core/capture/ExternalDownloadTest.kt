@@ -84,6 +84,42 @@ class ExternalDownloadTest {
         assertNull(ExternalIntake.fromView("fluxdown://download?url=not-a-link"))
     }
 
+    @Test fun protocolDirectoryAndAutoStartRespectUserPreference() {
+        val link = "fluxdown://download?url=https%3A%2F%2Fx.test%2Fa.zip"
+        val dir = "/storage/emulated/0/下载  📁"
+        val explicit = ExternalIntake.fromView("$link&dir=/ignored&saveDir=${enc(dir)}&autoStart=1&filename=sub%2Ffile.zip")!!
+        val prefs = mapOf(
+            SilentCapture.SILENT_PREF to true,
+            "download.remember_last_save_dir" to true,
+            "download.last_save_dir" to "/last",
+        )
+        assertEquals(dir, explicit.saveDir)
+        assertEquals("/alias", ExternalIntake.fromView("$link&dir=/alias")?.saveDir)
+        assertNull(SilentCapture.plan(explicit, state(emptyMap())))
+        val planned = SilentCapture.plan(explicit, state(prefs))!!.request
+        assertEquals(dir, planned.saveDir)
+        assertEquals("file.zip", planned.fileName)
+        assertFalse(planned.startPaused)
+        assertNull(planned.offeredSaveDir)
+        val noDir = SilentCapture.plan(ExternalIntake.fromView("$link&autoStart=1")!!, state(prefs))!!.request
+        assertEquals("/dl", noDir.saveDir)
+        assertNull(noDir.offeredSaveDir)
+        assertNull(SilentCapture.plan(ExternalIntake.fromView("$link&autoStart=0")!!, state(prefs)))
+        assertNull(SilentCapture.plan(ExternalIntake.fromView("$link&saveDir=${enc(dir)}")!!, state(prefs)))
+    }
+
+    @Test fun protocolIgnoresEmptyDirectoryAndConfirmsUnknownAutoStartValues() {
+        val link = "fluxdown://download?url=https%3A%2F%2Fx.test%2Fa.zip"
+        val prefs = mapOf(SilentCapture.SILENT_PREF to true)
+        val invalidStart = ExternalIntake.fromView("$link&autoStart=2&dir=/dl")!!
+        assertEquals(false, invalidStart.autoStart)
+        assertNull(SilentCapture.plan(invalidStart, state(prefs)))
+
+        val emptyDir = ExternalIntake.fromView("$link&saveDir=")!!
+        assertNull(emptyDir.saveDir)
+        assertEquals("/dl", SilentCapture.plan(emptyDir, state(prefs))!!.request.offeredSaveDir)
+    }
+
     // ── 分享文本 ──
 
     @Test fun sharedTextExtractsFirstLink() {
@@ -146,7 +182,7 @@ class ExternalDownloadTest {
             "download.remember_last_save_dir" to true,
             "download.last_save_dir" to " /last ",
         )
-        // 跟随上次 > 主机默认；分类目录不再在 Kotlin 侧决定，offeredSaveDir 交给 Rust 路由
+        // 目录仍按跟随上次 > 默认优先；分类开关开启（缺省）才交由 Rust 路由。
         val withCategories = SilentCapture.plan(video, state(remembered + ("custom_categories" to categories)))!!.request
         assertEquals("/last", withCategories.saveDir)
         assertEquals("/last", withCategories.offeredSaveDir)
@@ -154,6 +190,12 @@ class ExternalDownloadTest {
         val fallback = SilentCapture.plan(video, state(remembered - "download.remember_last_save_dir"))!!.request
         assertEquals("/dl", fallback.saveDir)
         assertEquals("/dl", fallback.offeredSaveDir)
+        val disabled = SilentCapture.plan(video, state(remembered + (SilentCapture.AUTO_CATEGORY_PREF to false)))!!.request
+        assertEquals("/last", disabled.saveDir)
+        assertNull(disabled.offeredSaveDir)
+        val defaultOnly = SilentCapture.plan(video, state(remembered + (SilentCapture.AUTO_CATEGORY_PREF to false) - "download.remember_last_save_dir"))!!.request
+        assertEquals("/dl", defaultOnly.saveDir)
+        assertNull(defaultOnly.offeredSaveDir)
         // 一个目录都算不出：退回确认弹层
         assertNull(SilentCapture.plan(video, state(mapOf(SilentCapture.SILENT_PREF to true), config = emptyMap())))
     }

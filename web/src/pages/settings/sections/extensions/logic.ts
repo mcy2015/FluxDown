@@ -1,7 +1,8 @@
 // 扩展设置的纯逻辑（无 React / 别名依赖，可被 bun test 直接加载）。
 // 语义与 crates/extensions（plugin_settings.rs / plugins.rs / plugin_auth.rs / managed_components.rs）逐条对齐。
 
-import type { MarketEntryDto, PluginAuthResponse, PluginDto, PluginRisk, SettingFieldDto } from '../../../../lib/rpc/protocol'
+import { byteUnit, type FileSizeUnits } from '../../../../lib/fileSizeUnits'
+import type { MarketEntryDto, PluginAuthResponse, PluginDto, PluginRisk, PluginSiteDefaultDto, SettingFieldDto } from '../../../../lib/rpc/protocol'
 
 // ── 插件设置校验 ────────────────────────────────────────────
 
@@ -53,6 +54,57 @@ export function rangeHint(field: SettingFieldDto): string | null {
   return null
 }
 
+/** Locale candidates for a client-local manifest setting presentation. */
+function settingLocaleCandidates(locale: string): string[] {
+  const normalized = locale.trim().replaceAll('_', '-').toLowerCase()
+  const parts = normalized.split('-')
+  const candidates: string[] = []
+  const add = (candidate: string) => {
+    if (!candidates.includes(candidate)) candidates.push(candidate)
+  }
+  const chinese = parts[0] === 'zh'
+  for (let end = parts.length; end > 0; end -= 1) {
+    const parent = parts.slice(0, end).join('-')
+    if (parent && (!chinese || parent !== 'zh')) add(parent)
+  }
+  if (chinese) {
+    const script = parts.slice(1).find((part) => part === 'hans' || part === 'hant')
+    const region = parts[1]
+    const aliases = script === 'hant' || (!script && ['tw', 'hk', 'mo'].includes(region ?? ''))
+      ? ['zh-hant', 'zh-tw', 'zh']
+      : script === 'hans' || (!script && ['cn', 'sg'].includes(region ?? ''))
+        ? ['zh-hans', 'zh-cn', 'zh']
+        : parts.length === 1 ? ['zh', 'zh-hans', 'zh-cn'] : ['zh']
+    aliases.forEach(add)
+  }
+  add('en')
+  return candidates
+}
+
+/** Derive presentation-only field text; setting keys, defaults and option values stay untouched. */
+export function localizedSettingField(field: SettingFieldDto, locale: string): SettingFieldDto {
+  const localizations = field.localizations ?? {}
+  const candidates = settingLocaleCandidates(locale)
+  const translations = candidates.map((candidate) => Object.entries(localizations).find(([key]) => key.toLowerCase() === candidate)?.[1])
+  const text = (select: (value: NonNullable<SettingFieldDto['localizations']>[string]) => string | undefined, original: string) => {
+    for (const localization of translations) {
+      const value = localization && select(localization)
+      if (value?.trim()) return value
+    }
+    return original
+  }
+  return {
+    ...field,
+    title: text((value) => value.title, field.title),
+    description: text((value) => value.description, field.description),
+    helperLabel: text((value) => value.helperLabel, field.helperLabel ?? ''),
+    options: field.options.map((option) => ({
+      ...option,
+      label: text((value) => value.options?.[option.value], option.label),
+    })),
+  }
+}
+
 // ── 市场 ────────────────────────────────────────────────────
 
 /** 市场列表每次展开的条数。 */
@@ -90,6 +142,28 @@ export function filterMarket(entries: readonly MarketEntryDto[], query: string):
     (entry) =>
       hit(entry.name) || hit(entry.pluginId) || hit(entry.description) || hit(entry.author) || entry.tags.some(hit),
   )
+}
+
+/**
+ * 分页切片（对齐 GPUI `market::page_of`）：前 `limit` 条可见，`remaining` = 其后还没展开的条数
+ * （0 = 不显示「显示更多」）。公开市场与专属插件区共用。
+ */
+export function pageOf<T>(items: readonly T[], limit: number): { visible: T[]; remaining: number } {
+  const shown = Math.min(Math.max(0, limit), items.length)
+  return { visible: items.slice(0, shown), remaining: items.length - shown }
+}
+
+/** 专属插件区条目数达到该值才出现搜索框（对齐 GPUI `PRIVATE_SEARCH_MIN_ENTRIES`）。 */
+export const PRIVATE_SEARCH_MIN_ENTRIES = 8
+
+/** 专属插件区是否显示搜索框（`total` = 可装条目数，未过滤）。 */
+export function privateSearchVisible(total: number): boolean {
+  return total >= PRIVATE_SEARCH_MIN_ENTRIES
+}
+
+/** 专属插件区过滤（对齐 GPUI `market::filter_private`）：搜索框不可见时忽略 `query`，可见时同公开市场规则。 */
+export function filterPrivate(entries: readonly MarketEntryDto[], query: string): MarketEntryDto[] {
+  return privateSearchVisible(entries.length) ? filterMarket(entries, query) : [...entries]
 }
 
 /** 引擎只安装 `yanked === 'none'` 的条目。 */
@@ -141,9 +215,27 @@ export function versionNewer(candidate: string, current: string): boolean {
 
 export type MarketAction = 'install' | 'update' | 'installed' | 'unavailable'
 
-/** 市场条目相对本机安装状态的动作；开发模式插件不被市场覆盖。 */
+/** 私有商店条目（`agent.privatePlugin.list`）；公开市场条目无 `channel`。 */
+export function isPrivateEntry(entry: MarketEntryDto): boolean {
+  return entry.channel === 'private'
+}
+
+/**
+ * 私有条目的安装将替换本机同 id 的非私有插件（公开市场 / 本机包安装的；dev 副本不算）：
+ * 权限确认弹窗据此追加替换警示。与 Rust `market::replaces_local_plugin` 逐条对齐。
+ */
+export function replacesLocalPlugin(entry: MarketEntryDto, installed: PluginDto | undefined): boolean {
+  return isPrivateEntry(entry) && installed !== undefined && !installed.devMode && installed.source !== 'private'
+}
+
+/**
+ * 市场条目相对本机安装状态的动作；开发模式插件不被市场覆盖。
+ * 私有隔离（镜像 crates/extensions/src/market.rs `market_action`）：`source === 'private'` 的已装插件
+ * 只受私有条目更新，公开条目对它一律按「已安装」处理（不给公开 Update / Install）。
+ */
 export function marketAction(entry: MarketEntryDto, installed: PluginDto | undefined): MarketAction {
   if (installed === undefined) return installable(entry) ? 'install' : 'unavailable'
+  if (installed.source === 'private' && !isPrivateEntry(entry)) return 'installed'
   if (!installed.devMode && installable(entry) && versionNewer(entry.version, installed.version)) return 'update'
   return 'installed'
 }
@@ -154,12 +246,64 @@ export function permissionsToConfirm(entry: MarketEntryDto, installed: PluginDto
   return entry.permissions.filter((permission) => !granted.includes(permission))
 }
 
-/** 已安装版本在市场中的撤回标记；未撤回或市场无此版本返回 null。 */
+/**
+ * 已安装版本在目录中的撤回标记；未撤回或目录无此版本返回 null。
+ * 私有隔离：`source === 'private'` 的插件只认私有条目，其余插件只认公开条目。
+ */
 export function installedVersionYanked(entries: readonly MarketEntryDto[], plugin: PluginDto): string | null {
   if (plugin.devMode) return null
-  const hit = entries.find((entry) => entry.pluginId === plugin.identity && entry.version === plugin.version)
+  const privateSource = plugin.source === 'private'
+  const hit = entries.find(
+    (entry) => isPrivateEntry(entry) === privateSource && entry.pluginId === plugin.identity && entry.version === plugin.version,
+  )
   if (hit === undefined || hit.yanked === '' || hit.yanked === 'none') return null
   return hit.yanked
+}
+
+/** 私有条目授权到期时间的展示串：缺省 / null / 空 = 永久（null）；无法解析原样返回，解析成功交给 `format`。 */
+export function privateExpiryText(expiresAt: string | null | undefined, format: (date: Date) => string): string | null {
+  if (expiresAt === undefined || expiresAt === null || expiresAt.trim() === '') return null
+  const ms = Date.parse(expiresAt)
+  return Number.isNaN(ms) ? expiresAt : format(new Date(ms))
+}
+
+/** 私有目录加载状态：`signedIn` 为 null = 尚未拿到过应答。 */
+export interface PrivateCatalogState {
+  loading: boolean
+  /** 拉取失败（只影响专属区）。 */
+  failed: boolean
+  signedIn: boolean | null
+  entries: readonly MarketEntryDto[]
+}
+
+/** 专属区呈现：hidden 整区不展示（未请求 / 已登录无授权，防存在性暗示）。 */
+export type PrivateSectionView = 'hidden' | 'loading' | 'error' | 'signIn' | 'list'
+
+/** 专属区呈现判定（镜像 crates/extensions/src/market.rs `private_section_view`）。 */
+export function privateSectionView(state: PrivateCatalogState): PrivateSectionView {
+  if (state.failed) return 'error'
+  if (state.signedIn === null) return state.loading ? 'loading' : 'hidden'
+  if (!state.signedIn) return 'signIn'
+  return latestPerPlugin(state.entries).length === 0 ? 'hidden' : 'list'
+}
+
+/** 私有目录的初始状态：尚未请求。 */
+export const INITIAL_PRIVATE_CATALOG: PrivateCatalogState = { loading: false, failed: false, signedIn: null, entries: [] }
+
+/**
+ * 发起一次拉取后的状态（镜像 GPUI `PrivateUi::begin_load`）。
+ * `reset`：丢弃已有目录回到加载态（首次 / 重试 / 登录态变化）。
+ * 否则（刷新 / 安装时发现版本已变）：已加载的目录保持显示，完成后整体替换，不闪空；
+ * 失败态没有可展示的条目，回到加载态。
+ */
+export function beginPrivateLoad(current: PrivateCatalogState, reset: boolean): PrivateCatalogState {
+  if (reset || current.failed) return { ...INITIAL_PRIVATE_CATALOG, loading: true }
+  return { ...current, loading: true }
+}
+
+/** 拉取失败后的状态：只影响专属区，错误条取代列表。 */
+export function failedPrivateLoad(current: PrivateCatalogState): PrivateCatalogState {
+  return { ...current, loading: false, failed: true }
 }
 
 /** 市场 `yanked` 标记 → i18n 键；空 / 未知值不展示。 */
@@ -265,9 +409,13 @@ export function hostsToConfirm(entry: MarketEntryDto, installed: PluginDto | und
 /** 安装 / 更新成功后的授权处理：无待授权 → none；市场预确认与 pending 吻合 → grant；其余 → dialog。 */
 export type PostInstallConsent = 'none' | 'grant' | 'dialog'
 
+export function hasPendingConsent(plugin: PluginDto): boolean {
+  return (plugin.consentPending?.length ?? 0) > 0 || (plugin.consentPendingHosts?.length ?? 0) > 0
+}
+
 export function postInstallConsent(plugin: PluginDto, confirmed: ConsentSet | null): PostInstallConsent {
-  const pending: ConsentSet = { permissions: plugin.consentPending, networkHosts: plugin.consentPendingHosts }
-  if (pending.permissions.length === 0 && pending.networkHosts.length === 0) return 'none'
+  if (!hasPendingConsent(plugin)) return 'none'
+  const pending: ConsentSet = { permissions: plugin.consentPending ?? [], networkHosts: plugin.consentPendingHosts ?? [] }
   if (confirmed !== null && consentMatches(confirmed, pending)) return 'grant'
   return 'dialog'
 }
@@ -290,8 +438,120 @@ export function liveDialogPlugins(plugins: readonly PluginDto[], open: DialogIde
     detail: find(open.detail),
     settings: find(open.settings),
     auth: find(open.auth),
-    consent: consent !== null && postInstallConsent(consent, null) === 'none' ? null : consent,
+    consent: consent !== null && hasPendingConsent(consent) ? consent : null,
   }
+}
+
+export interface PairConflict {
+  owner: string
+  pattern: string
+  other: string
+  otherPattern: string
+  site?: string
+}
+
+export interface SiteConflict {
+  /** 站点键（同 `PluginSiteDefaultDto.site`）。 */
+  site: string
+  /** 能处理该站点链接的插件，按插件列表顺序。 */
+  plugins: string[]
+  /** 参与重叠的（插件，模式），去重。 */
+  patterns: { identity: string; pattern: string }[]
+}
+
+export interface ConflictReport {
+  sites: SiteConflict[]
+  unscoped: PairConflict[]
+  pending: PairConflict[]
+  duplicates: PairConflict[]
+}
+
+export type SiteResolution = { kind: 'confirmed' } | { kind: 'automatic'; identity: string } | { kind: 'unset' }
+
+/** 对照 GPUI `conflict_report`；`identity` 给定时只取与该插件相关的配对。 */
+export function conflictReport(plugins: readonly PluginDto[], identity?: string): ConflictReport {
+  const enabled = (id: string) => plugins.some((plugin) => plugin.enabled && plugin.identity === id)
+  const order = (id: string) => plugins.findIndex((plugin) => plugin.identity === id)
+  const report: ConflictReport = { sites: [], unscoped: [], pending: [], duplicates: [] }
+  for (const owner of plugins) {
+    for (const conflict of owner.resolverUrlConflicts ?? []) {
+      if (identity !== undefined && identity !== owner.identity && identity !== conflict.otherIdentity) continue
+      const pair: PairConflict = {
+        owner: owner.identity,
+        pattern: conflict.pattern,
+        other: conflict.otherIdentity,
+        otherPattern: conflict.otherPattern,
+        site: conflict.site,
+      }
+      if (pair.owner === pair.other) {
+        report.duplicates.push(pair)
+      } else if (!owner.enabled || !enabled(pair.other)) {
+        report.pending.push(pair)
+      } else if (pair.site !== undefined) {
+        let group = report.sites.find((item) => item.site === pair.site)
+        if (group === undefined) {
+          group = { site: pair.site, plugins: [], patterns: [] }
+          report.sites.push(group)
+        }
+        for (const [plugin, pattern] of [[pair.owner, pair.pattern], [pair.other, pair.otherPattern]] as const) {
+          if (!group.plugins.includes(plugin)) group.plugins.push(plugin)
+          if (!group.patterns.some((item) => item.identity === plugin && item.pattern === pattern)) {
+            group.patterns.push({ identity: plugin, pattern })
+          }
+        }
+      } else {
+        report.unscoped.push(pair)
+      }
+    }
+  }
+  for (const group of report.sites) {
+    group.plugins.sort((a, b) => order(a) - order(b))
+    group.patterns.sort((a, b) => order(a.identity) - order(b.identity))
+  }
+  report.sites.sort((a, b) => (a.site < b.site ? -1 : a.site > b.site ? 1 : 0))
+  return report
+}
+
+/** 对照站点默认记录判断该站点是否已处理；已确认的记录须覆盖全部冲突插件。 */
+export function siteResolution(conflict: SiteConflict, defaults: readonly PluginSiteDefaultDto[]): SiteResolution {
+  const entry = defaults.find((item) => item.site === conflict.site)
+  if (entry === undefined || !conflict.plugins.includes(entry.identity)) return { kind: 'unset' }
+  if (entry.automatic) return { kind: 'automatic', identity: entry.identity }
+  return conflict.plugins.every((plugin) => entry.candidates.includes(plugin)) ? { kind: 'confirmed' } : { kind: 'unset' }
+}
+
+export function pluginDisplayName(plugins: readonly PluginDto[], identity: string): string {
+  return plugins.find((plugin) => plugin.identity === identity)?.name ?? identity
+}
+
+/** 安装 / 启用成功后的提示；已确认的站点不再提示，无事项返回 null。 */
+export function conflictNotice(
+  plugins: readonly PluginDto[],
+  defaults: readonly PluginSiteDefaultDto[],
+  identity: string,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): string | null {
+  const report = conflictReport(plugins, identity)
+  const join = t('pluginResolverConflictJoin')
+  const names = (ids: readonly string[]) => ids.map((id) => pluginDisplayName(plugins, id)).join(join)
+  const unique = (ids: string[]) => [...new Set(ids)]
+  const lines: string[] = []
+  const open = report.sites.filter((site) => siteResolution(site, defaults).kind !== 'confirmed')
+  if (open.length > 0) {
+    lines.push(
+      t('pluginResolverConflictNoticeSites', {
+        plugins: names(unique(open.flatMap((site) => site.plugins))),
+        sites: open.map((site) => site.site).join(join),
+      }),
+    )
+  }
+  if (report.unscoped.length > 0) {
+    lines.push(t('pluginResolverConflictNoticeAny', { plugins: names(unique(report.unscoped.flatMap((pair) => [pair.owner, pair.other]))) }))
+  }
+  if (report.pending.length > 0) {
+    lines.push(t('pluginResolverConflictNoticePending', { plugins: names(unique(report.pending.flatMap((pair) => [pair.owner, pair.other]))) }))
+  }
+  return lines.length > 0 ? lines.join('\n') : null
 }
 
 // ── 插件登录挑战 ────────────────────────────────────────────
@@ -381,17 +641,16 @@ export function safeHttpUrl(value: string): string | null {
 
 // ── 组件 ────────────────────────────────────────────────────
 
-/** 1024 进制的人类可读字节数（`0 B` / `1.5 KB` / `12.3 MB` / `1.0 GB`）。 */
-export function formatBytes(bytes: number): string {
-  const units = ['B', 'KB', 'MB', 'GB']
+/** 1024 进制的人类可读字节数；单位由设备本地显示偏好选择。 */
+export function formatBytes(bytes: number, units?: FileSizeUnits): string {
   const clamped = Math.max(0, bytes)
   let value = clamped
   let unit = 0
-  while (value >= 1024 && unit < units.length - 1) {
+  while (value >= 1024 && unit < 3) {
     value /= 1024
     unit += 1
   }
-  return unit === 0 ? `${Math.trunc(clamped)} B` : `${value.toFixed(1)} ${units[unit]}`
+  return unit === 0 ? `${Math.trunc(clamped)} ${byteUnit(unit, units)}` : `${value.toFixed(1)} ${byteUnit(unit, units)}`
 }
 
 export type MarketSort = 'default' | 'newest' | 'favorites'

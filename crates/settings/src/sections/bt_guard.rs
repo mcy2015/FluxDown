@@ -14,13 +14,14 @@ use gpui::{
 use gpui_component::{Disableable as _, WindowExt as _, h_flex, switch::Switch, v_flex};
 
 use super::{
-    SectionContext, bt_guard_bans, bt_guard_events,
+    SectionContext, bt_guard_bans, bt_guard_client_rules, bt_guard_events,
     subscription::{self, ListFormat, format_unix},
 };
 use crate::model::bt_guard::{attribution_url, format_bytes};
 use crate::store::{BT_GUARD_STATE_LOAD, SettingsStore};
 use crate::ui::{
     Control, SettingsRow, SettingsSection, SettingsTab, body_text, meta_text, row_loading_button,
+    tone_chip,
 };
 
 const REPORT_KEY: &str = "bt_guard_report_enabled";
@@ -29,11 +30,18 @@ const REPORT_KEY: &str = "bt_guard_report_enabled";
 pub(crate) fn tabs(ctx: &SectionContext, cx: &mut App) -> Vec<SettingsTab> {
     let enabled = ctx.store.read(cx).daemon_bool("bt_guard_enabled");
     let cloud_enabled = ctx.store.read(cx).daemon_bool("bt_guard_cloud_enabled");
+    let fingerprint_on = ctx
+        .store
+        .read(cx)
+        .daemon_str("bt_guard_rule_fingerprint")
+        .trim()
+        != "off";
     vec![
         SettingsTab::new("guard", ctx.t("btGuardTab")).sections([
             general_section(ctx),
             stats_section(ctx),
             rules_section(ctx, enabled),
+            bt_guard_client_rules::section(ctx, enabled && fingerprint_on),
             thresholds_section(ctx, enabled),
             actions_section(ctx, enabled),
             exemptions_section(ctx, enabled),
@@ -41,9 +49,12 @@ pub(crate) fn tabs(ctx: &SectionContext, cx: &mut App) -> Vec<SettingsTab> {
             filter_section(ctx, enabled),
             report_section(ctx),
         ]),
-        SettingsTab::new("guardBans", ctx.t("btGuardTabBans")).section(bt_guard_bans::section(ctx)),
+        SettingsTab::new("guardBans", ctx.t("btGuardTabBans"))
+            .section(bt_guard_bans::section(ctx))
+            .wide(),
         SettingsTab::new("guardEvents", ctx.t("btGuardTabEvents"))
-            .section(bt_guard_events::section(ctx)),
+            .section(bt_guard_events::section(ctx))
+            .wide(),
     ]
 }
 
@@ -147,7 +158,7 @@ fn status_row(ctx: &SectionContext) -> SettingsRow {
                     cx,
                 )
                 .on_click(move |_, _, cx| {
-                    click_store.update(cx, |store, cx| store.load_bt_guard_state(cx));
+                    click_store.update(cx, |store, cx| store.reload_bt_guard(cx));
                 }),
             )
             .into_any_element()
@@ -256,7 +267,7 @@ fn thresholds_section(ctx: &SectionContext, enabled: bool) -> SettingsSection {
                 "btGuardMinTorrent",
                 Some("btGuardMinTorrentDesc"),
                 ctx.daemon_number("bt_guard_min_torrent_mib")
-                    .unit(ctx.t("btGuardUnitMib")),
+                    .unit(fluxdown_ui_components::size_units::labels()[2]),
             )
             .disabled(!enabled),
         )
@@ -287,7 +298,7 @@ fn actions_section(ctx: &SectionContext, enabled: bool) -> SettingsSection {
                 "btGuardThrottleKib",
                 Some("btGuardThrottleKibDesc"),
                 ctx.daemon_number("bt_guard_throttle_kib")
-                    .unit(ctx.t("btGuardUnitKibps")),
+                    .unit(fluxdown_ui_components::size_units::rate_labels()[1]),
             )
             .disabled(!enabled),
         )
@@ -780,30 +791,18 @@ pub(crate) fn action_chip(action: &str, label: SharedString, cx: &App) -> Div {
         "allow" => extended.colors.success,
         _ => tokens.colors.muted_foreground,
     };
-    div()
-        .flex_none()
-        .max_w_full()
-        .truncate()
-        .px(tokens.spacing.xs)
-        .rounded(tokens.radius.sm)
-        .border_1()
-        .border_color(color)
-        .text_color(color)
-        .text_size(extended.caption.size)
-        .line_height(extended.caption.line_height)
-        .child(label)
+    tone_chip(color, label, cx)
 }
 
 #[cfg(test)]
 mod tests {
     use fluxdown_protocol::{BtGuardCloudStatusDto, BtGuardFilterSourceDto};
     use fluxdown_ui_i18n::I18nCatalog;
-    use std::sync::Arc;
 
     use super::{CloudLine, cloud_lines, filter_source_status};
 
     fn translator() -> fluxdown_ui_i18n::Translator {
-        let catalog = Arc::new(I18nCatalog::load_embedded().unwrap_or_else(|e| panic!("{e}")));
+        let catalog = I18nCatalog::load_embedded().unwrap_or_else(|e| panic!("{e}"));
         catalog.translator("en")
     }
 

@@ -1,7 +1,8 @@
 import { afterAll, beforeEach, expect, mock, test } from "bun:test";
 import { bustApiCaches } from "../src/lib/api-cache";
 import { markReleaseViewer, recordUpdateAssets, resetReleaseViewers } from "../src/lib/download-gate";
-import { DOWNLOAD_PASS_COOKIE, issueDownloadPass } from "../src/lib/download-pass";
+import { resetMemberCache } from "../src/lib/download-member";
+import { DOWNLOAD_PASS_COOKIE, MEMBER_PASS_COOKIE, issueDownloadPass, issueMemberPass } from "../src/lib/download-pass";
 
 let configured = true;
 let cdnConfigured = true;
@@ -9,20 +10,26 @@ const MAINLAND_IP = "114.114.114.114";
 const MAINLAND_IPV6 = "2408:8207:78ae:7a51:f55e:4f2f:261d:ccc9";
 /** 反代按边缘国家码（ESA Ali-Ip-Country / CF-IPCountry）写入的 X-Client-Country。 */
 const COUNTRY: Record<string, string> = {
-  [MAINLAND_IP]: "CN", [MAINLAND_IPV6]: "CN", "8.8.8.8": "US", "1.1.1.1": "HK",
+  [MAINLAND_IP]: "CN", [MAINLAND_IPV6]: "CN", "114.114.114.115": "CN", "114.114.115.1": "CN",
+  "8.8.8.8": "US", "1.1.1.1": "HK",
 };
 const signatures: string[] = [];
 const PASS_SECRET = "pass-secret";
+let budgetGb = 0;
 // 与 bt-guard-proxy.test.ts / download-pass.test.ts 共用同一进程的模块表：bun 的 mock.module 首次注册后导出名集合即固定，此处必须含全部 astro:env/server 导出。
-mock.module("astro:env/server", () => ({
-  GITHUB_TOKEN: "", GITHUB_REPO: "owner/repo", FLUXCLOUD_API_BASE: "", DOWNLOAD_PASS_SECRET: PASS_SECRET,
-}));
+const envMock = () => ({
+  GITHUB_TOKEN: "", GITHUB_REPO: "owner/repo", FLUXCLOUD_API_BASE: "http://cloud.test", DOWNLOAD_PASS_SECRET: PASS_SECRET,
+  CN_CDN_DAILY_BUDGET_GB: budgetGb,
+});
+/** FluxCloud `GET /api/v1/me` 认得的访问令牌 → 是否有套餐能力 downloadUnlimited。 */
+const CLOUD_TOKENS: Record<string, boolean> = { "member-access-token-01": true, "free-access-token-0001": false };
+mock.module("astro:env/server", envMock);
 const ossMock = () => ({
   ossConfigured: configured,
   cdnConfigured,
-  cdnDownloadUrl: (key: string) => {
+  cdnDownloadUrl: (key: string, network: string) => {
     signatures.push("CDN");
-    return `https://cdn.example/${key}?auth_key=signed`;
+    return `https://cdn.example/${key}?auth_key=${network}`;
   },
   releaseObjectKey: (tag: string, name: string) => `${tag}/${name}`,
   presignOssHeadUrl: (key: string) => {
@@ -50,13 +57,21 @@ let headSize = "12";
 let requests: string[] = [];
 let sequence = 0;
 
+/** 把当前 `v${sequence}/app.zip` 登记为更新清单资产（/api/release 生成清单时登记）：更新器只能经镜像拿它。 */
+function manifest() {
+  recordUpdateAssets("stable", [{ tag: `v${sequence}`, name: "app.zip" }]);
+}
+
 beforeEach(() => {
   bustApiCaches();
+  resetMemberCache();
   resetReleaseViewers();
   markReleaseViewer(MAINLAND_IP);
   configured = true;
   cdnConfigured = true;
   mock.module("../src/lib/oss", ossMock);
+  budgetGb = 0;
+  mock.module("astro:env/server", envMock);
   pan123Configured = false;
   pan123Link = "https://pan.example/app.zip";
   mock.module("../src/lib/pan123", pan123Mock);
@@ -66,9 +81,15 @@ beforeEach(() => {
   signatures.length = 0;
   requests = [];
   sequence++;
+  manifest();
   globalThis.fetch = (async (input, init) => {
     const url = String(input);
     requests.push(url);
+    if (url === "http://cloud.test/api/v1/me") {
+      const token = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+      if (!(token in CLOUD_TOKENS)) return Response.json({ code: "unauthorized" }, { status: 401 });
+      return Response.json({ plan: "pro", entitlements: { downloadUnlimited: CLOUD_TOKENS[token] } });
+    }
     if (init?.method === "HEAD") return new Response(null, { headers: { "content-length": headSize } });
     if (status !== 200) return new Response(null, { status });
     const release = { tag_name: `v${sequence}`, draft, prerelease, assets: [{
@@ -88,6 +109,7 @@ function pass(ip = MAINLAND_IP, now = Date.now()): string {
 /** 缺省模拟读过发布清单的大陆访客；clientIp 传空串时不带 X-Client-IP（按 TCP 对端 10.0.0.1）。 */
 async function get(
   source = "", tag = `v${sequence}`, filename = "app.zip", clientIp = MAINLAND_IP, userAgent = "", cookie = "",
+  token = "",
 ) {
   const url = new URL(`https://site.example/api/download/${filename}`);
   if (source) url.searchParams.set("source", source);
@@ -97,16 +119,19 @@ async function get(
   if (COUNTRY[clientIp]) headers["x-client-country"] = COUNTRY[clientIp];
   if (userAgent) headers["user-agent"] = userAgent;
   if (cookie) headers.cookie = cookie;
+  if (token) headers.authorization = `Bearer ${token}`;
   const request = new Request(url, { headers });
   return GET({ params: { filename }, url, request, clientAddress: "10.0.0.1" } as Parameters<typeof GET>[0]);
 }
 
-test("mainland is the edge's country code, so IPv6 visitors count and HK / unknown do not", async () => {
-  for (const [ip, expected] of [[MAINLAND_IPV6, "cdn"], ["1.1.1.1", "github"], ["10.9.9.9", "github"]]) {
+test("mainland is the edge's country code over IPv4; IPv6, HK and unknown go to GitHub", async () => {
+  // IPv6 签发的链接在只有 IPv4 的 dl-cn 上对不上网段（mirrorNetworkId），只能走 GitHub。
+  for (const [ip, expected] of [[MAINLAND_IPV6, "github"], ["1.1.1.1", "github"], ["10.9.9.9", "github"]]) {
     markReleaseViewer(ip);
     const response = await get("auto", `v${sequence}`, "app.zip", ip, "Mozilla/5.0", pass(ip));
     expect(response.headers.get("X-Download-Source")).toBe(expected);
   }
+  expect(signatures).toEqual([]);
 });
 
 test("github never signs or probes OSS, even for mainland visitors", async () => {
@@ -131,11 +156,13 @@ test("mainland visitors get a verified OSS asset through the signed CDN, else Gi
   for (const source of ["auto", ""]) {
     const response = await get(source, `v${sequence}`, "app.zip", MAINLAND_IP);
     expect(response.headers.get("X-Download-Source")).toBe("cdn");
-    expect(response.headers.get("Location")).toBe(`https://cdn.example/v${sequence}/app.zip?auth_key=signed`);
+    // 链接绑定访客 /24：114.114.114.x → 727272。
+    expect(response.headers.get("Location")).toBe(`https://cdn.example/v${sequence}/app.zip?auth_key=727272`);
   }
   // HEAD 结果缓存：同一资产只探测一次。
   expect(signatures).toEqual(["HEAD", "CDN", "CDN"]);
   sequence++;
+  manifest();
   headSize = "11";
   signatures.length = 0;
   const missing = await get("auto", `v${sequence}`, "app.zip", MAINLAND_IP);
@@ -167,6 +194,7 @@ test("mainland requests that never read the release manifest or come from script
     expect((await get(source)).headers.get("X-Download-Source")).toBe("github");
   }
   markReleaseViewer(MAINLAND_IP);
+  manifest();
   for (const ua of ["curl/8.7.1", "python-requests/2.32", "Go-http-client/2.0", "Wget/1.21"]) {
     expect((await get("auto", `v${sequence}`, "app.zip", MAINLAND_IP, ua)).headers.get("X-Download-Source")).toBe("github");
   }
@@ -209,6 +237,7 @@ test("reading the manifest admits the visitor for 24 hours", async () => {
   try {
     resetReleaseViewers();
     markReleaseViewer(MAINLAND_IP, now);
+    manifest();
     now += 24 * 3600 * 1000 - 1;
     expect((await get("auto")).headers.get("X-Download-Source")).toBe("cdn");
     now += 2;
@@ -226,6 +255,89 @@ test("size mismatch: mainland falls back to GitHub, forced OSS returns 503 witho
   expect(response.status).toBe(503);
   expect(response.headers.has("Location")).toBe(false);
   expect(signatures).toEqual(["HEAD"]);
+});
+
+test("updaters only get current-manifest assets from the mirror; browsers with a pass can fetch any", async () => {
+  recordUpdateAssets("stable", [{ tag: `v${sequence + 100}`, name: "app.zip" }]);
+  for (const ua of ["", "fluxdown-agent/0.6.6", "fluxdown-android/0.6.6"]) {
+    for (const source of ["auto", "oss"]) {
+      const response = await get(source, `v${sequence}`, "app.zip", MAINLAND_IP, ua);
+      // 成本闸挡回的不是「镜像不可用」：source=oss 也走 GitHub，不返回 503。
+      expect(response.headers.get("X-Download-Source")).toBe("github");
+      expect(response.headers.get("X-Download-Limit")).toBe("asset");
+    }
+  }
+  expect(signatures).toEqual([]);
+  const browser = await get("auto", `v${sequence}`, "app.zip", MAINLAND_IP, "Mozilla/5.0 (Windows NT 10.0)", pass());
+  expect(browser.headers.get("X-Download-Source")).toBe("cdn");
+  expect(browser.headers.has("X-Download-Limit")).toBe(false);
+});
+
+test("re-signing the same file per IP is capped, then GitHub with X-Download-Limit", async () => {
+  for (let i = 0; i < 8; i++) {
+    expect((await get("auto")).headers.get("X-Download-Source")).toBe("cdn");
+  }
+  const capped = await get("auto");
+  expect(capped.headers.get("X-Download-Source")).toBe("github");
+  expect(capped.headers.get("X-Download-Limit")).toBe("ip-quota");
+  // 配额按访客 IP 计：同网段的另一台机器不受影响。
+  markReleaseViewer("114.114.114.115");
+  expect((await get("auto", `v${sequence}`, "app.zip", "114.114.114.115")).headers.get("X-Download-Source")).toBe("cdn");
+});
+
+test("daily budget: updaters stop at 80% so browsers keep the remainder", async () => {
+  // 资产 12 字节：预算 14 字节时更新器上限 11.2 字节，浏览器 14 字节。
+  budgetGb = 14e-9;
+  mock.module("astro:env/server", envMock);
+  const updater = await get("auto", `v${sequence}`, "app.zip", MAINLAND_IP, "fluxdown-agent/0.6.6");
+  expect(updater.headers.get("X-Download-Source")).toBe("github");
+  expect(updater.headers.get("X-Download-Limit")).toBe("budget");
+  expect((await get("auto", `v${sequence}`, "app.zip", MAINLAND_IP, "Mozilla/5.0", pass())).headers.get("X-Download-Source"))
+    .toBe("cdn");
+  // 预算用掉 12 字节后，另一 IP 的新签发超出预算。
+  markReleaseViewer("114.114.115.1");
+  const other = await get("auto", `v${sequence}`, "app.zip", "114.114.115.1", "Mozilla/5.0", pass("114.114.115.1"));
+  expect(other.headers.get("X-Download-Limit")).toBe("budget");
+});
+
+test("members skip the mirror cost gate without consuming it; FluxCloud is asked once per token", async () => {
+  // 资产 12 字节：预算 14 字节时更新器上限 11.2 字节，浏览器 14 字节。
+  budgetGb = 14e-9;
+  mock.module("astro:env/server", envMock);
+  const updater = "fluxdown-agent/0.6.6";
+  for (let i = 0; i < 10; i++) {
+    const response = await get("auto", `v${sequence}`, "app.zip", MAINLAND_IP, updater, "", "member-access-token-01");
+    expect(response.headers.get("X-Download-Source")).toBe("cdn");
+    expect(response.headers.get("X-Download-Member")).toBe("1");
+  }
+  expect(requests.filter((url) => url.startsWith("http://cloud.test/")).length).toBe(1);
+  // 非会员与无效令牌照旧受预算限制。
+  for (const token of ["free-access-token-0001", "revoked-access-token-1"]) {
+    const response = await get("auto", `v${sequence}`, "app.zip", MAINLAND_IP, updater, "", token);
+    expect(response.headers.get("X-Download-Limit")).toBe("budget");
+    expect(response.headers.has("X-Download-Member")).toBe(false);
+  }
+  // 会员的签发没有计入当日预算与每 IP 配额：浏览器仍拿得到镜像。
+  expect((await get("auto", `v${sequence}`, "app.zip", MAINLAND_IP, "Mozilla/5.0", pass())).headers.get("X-Download-Source"))
+    .toBe("cdn");
+});
+
+test("a member pass replaces the captcha pass and lifts the per-IP quota for browsers", async () => {
+  const browser = "Mozilla/5.0 (Windows NT 10.0)";
+  const member = `${MEMBER_PASS_COOKIE}=${issueMemberPass(PASS_SECRET, MAINLAND_IP)}`;
+  for (let i = 0; i < 10; i++) {
+    const response = await get("auto", `v${sequence}`, "app.zip", MAINLAND_IP, browser, member);
+    expect(response.headers.get("X-Download-Source")).toBe("cdn");
+    expect(response.headers.get("X-Download-Member")).toBe("1");
+  }
+  // 绑定签发 IP；验证码通行证的值换到会员 Cookie 名下不算。
+  for (const cookie of [
+    `${MEMBER_PASS_COOKIE}=${issueMemberPass(PASS_SECRET, "114.114.114.115")}`,
+    `${MEMBER_PASS_COOKIE}=${issueDownloadPass(PASS_SECRET, MAINLAND_IP)}`,
+  ]) {
+    expect((await get("auto", `v${sequence}`, "app.zip", MAINLAND_IP, browser, cookie)).headers.get("X-Download-Source"))
+      .toBe("github");
+  }
 });
 
 /** 开启 123，并把当前 `v${sequence}/app.zip` 登记为更新清单资产（/api/release 生成清单时登记）。 */
@@ -450,4 +562,26 @@ test("404 remains authoritative and cold API outages cannot produce signatures",
   expect((await get("github")).status).toBe(503);
   expect((await get("oss")).status).toBe(503);
   expect(signatures).toEqual([]);
+});
+
+const HIT_URL = "http://cloud.test/api/v1/site/traffic/hit";
+const BROWSER = "Mozilla/5.0 (Windows NT 10.0) Chrome/120";
+
+test("browser downloads with a valid fd_src report a download hit without blocking the 302", async () => {
+  const response = await get("github", `v${sequence}`, "app.zip", "8.8.8.8", BROWSER, "a=1; fd_src=partner-a");
+  expect(response.status).toBe(302);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(requests.filter((url) => url === HIT_URL).length).toBe(1);
+});
+
+test("traffic attribution skips updaters, scripts, invalid slugs and failed downloads", async () => {
+  const hits = () => requests.filter((url) => url === HIT_URL).length;
+  await get("github", `v${sequence}`, "app.zip", "8.8.8.8", "fluxdown-agent/0.6.6", "fd_src=partner-a");
+  await get("github", `v${sequence}`, "app.zip", "8.8.8.8", "", "fd_src=partner-a");
+  await get("github", `v${sequence}`, "app.zip", "8.8.8.8", "curl/8.0", "fd_src=partner-a");
+  await get("github", `v${sequence}`, "app.zip", "8.8.8.8", BROWSER, "fd_src=Bad_Slug");
+  await get("github", `v${sequence}`, "app.zip", "8.8.8.8", BROWSER, "");
+  expect((await get("github", `v${sequence}`, "missing.zip", "8.8.8.8", BROWSER, "fd_src=partner-a")).status).toBe(404);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(hits()).toBe(0);
 });

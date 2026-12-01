@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use fluxdown_protocol::app_icon::AppIconChoice;
-use fluxdown_protocol::{AgentSnapshot, PowerStatusDto};
+use fluxdown_protocol::{AgentSnapshot, PowerAction, PowerStatusDto};
 use fluxdown_ui_i18n::{I18nCatalog, Translator};
 use serde_json::Value;
 
@@ -43,6 +43,8 @@ pub(super) struct TrayPresenter {
     port: Option<Arc<dyn TrayPort>>,
     translator: Option<Translator>,
     last: Option<Inputs>,
+    #[cfg(windows)]
+    last_dot: Option<super::DownloadDot>,
     icons: IconStore,
     /// 当前选择对应的图标；选择变化时才重新读取 / 缩放图片。
     icon: Option<(AppIconChoice, TrayIconSource)>,
@@ -53,9 +55,7 @@ impl TrayPresenter {
         let translator = port
             .as_ref()
             .and_then(|_| match I18nCatalog::load_embedded() {
-                Ok(catalog) => {
-                    Some(Arc::new(catalog).translator(&fluxdown_ui_i18n::system_locale()))
-                }
+                Ok(catalog) => Some(catalog.translator(&fluxdown_ui_i18n::system_locale())),
                 Err(error) => {
                     tracing::warn!(error = %error, "tray translations unavailable");
                     None
@@ -65,6 +65,8 @@ impl TrayPresenter {
             port,
             translator,
             last: None,
+            #[cfg(windows)]
+            last_dot: None,
             icons: IconStore::new(agent_data_dir.as_ref()),
             icon: None,
         }
@@ -75,6 +77,8 @@ impl TrayPresenter {
             port,
             translator,
             last,
+            #[cfg(windows)]
+            last_dot,
             icons,
             icon,
         } = self;
@@ -82,7 +86,12 @@ impl TrayPresenter {
             return;
         };
         let inputs = events.inspect(Inputs::read);
-        if last.as_ref() == Some(&inputs) {
+        #[cfg(windows)]
+        let download_dot = events.tray_download_dot();
+        let unchanged = last.as_ref() == Some(&inputs);
+        #[cfg(windows)]
+        let unchanged = unchanged && *last_dot == download_dot;
+        if unchanged {
             return;
         }
         let locale = inputs
@@ -92,6 +101,21 @@ impl TrayPresenter {
         translator.set_locale(&locale);
         let mut model = build(translator, &inputs, COUNTDOWN_IN_MENU);
         model.icon = cached_icon(icon, icons, &inputs.icon);
+        #[cfg(windows)]
+        {
+            model.download_dot = download_dot;
+            if let Some(dot) = download_dot {
+                use std::fmt::Write as _;
+                let label = match dot {
+                    super::DownloadDot::Downloading => "trayDownloadsInProgress",
+                    super::DownloadDot::Completed => "trayDownloadsCompleted",
+                    super::DownloadDot::Failed => "trayDownloadsFailed",
+                };
+                let result = write!(model.tooltip, " · {}", translator.text(label));
+                debug_assert!(result.is_ok());
+            }
+            *last_dot = download_dot;
+        }
         port.apply(&model);
         *last = Some(inputs);
     }
@@ -114,17 +138,22 @@ fn cached_icon(
 }
 
 /// macOS 不给状态栏项设 tooltip（#953：macOS 27 上 tooltip 收不到移出事件而常驻），
-/// 倒计时改挂在「取消关机」菜单项上。
+/// 倒计时改挂在取消完成动作的菜单项上。
 const COUNTDOWN_IN_MENU: bool = cfg!(target_os = "macos");
 
 fn build(translator: &Translator, inputs: &Inputs, countdown_in_menu: bool) -> TrayModel {
+    let (countdown_key, cancel_key) = match inputs.power.action {
+        PowerAction::Shutdown => ("shutdownCountdown", "trayCancelShutdown"),
+        PowerAction::Sleep => ("sleepCountdown", "trayCancelSleep"),
+        PowerAction::Quit => ("quitCountdown", "trayCancelQuit"),
+    };
     let remaining = inputs.power.countdown_remaining_secs.map(format_remaining);
     let tooltip = remaining.as_ref().map_or_else(
         || DEFAULT_TOOLTIP.to_owned(),
-        |time| translator.text_with("shutdownCountdown", &[("time", time)]),
+        |time| translator.text_with(countdown_key, &[("time", time)]),
     );
     let cancel_shutdown = inputs.power.armed_delay_secs.map(|_| {
-        let label = translator.text("trayCancelShutdown");
+        let label = translator.text(cancel_key);
         match remaining.as_ref() {
             Some(time) if countdown_in_menu => format!("{label} ({time})"),
             _ => label.to_owned(),
@@ -142,6 +171,8 @@ fn build(translator: &Translator, inputs: &Inputs, countdown_in_menu: bool) -> T
         tooltip,
         // 图标由 `TrayPresenter` 按应用图标偏好填入（需要读图片文件）。
         icon: TrayIconSource::Default,
+        #[cfg(windows)]
+        download_dot: None,
     }
 }
 
@@ -155,7 +186,9 @@ mod tests {
     use super::*;
 
     fn translator(locale: &str) -> Translator {
-        Arc::new(I18nCatalog::load_embedded().expect("embedded catalog")).translator(locale)
+        I18nCatalog::load_embedded()
+            .expect("embedded catalog")
+            .translator(locale)
     }
 
     #[test]
@@ -166,6 +199,8 @@ mod tests {
             power: PowerStatusDto {
                 armed_delay_secs: Some(60),
                 countdown_remaining_secs: Some(65),
+                action: PowerAction::Shutdown,
+                ..PowerStatusDto::default()
             },
             icon: AppIconChoice::Default,
         };
@@ -190,31 +225,43 @@ mod tests {
     /// 查表缺键时 `Translator` 回退为键名；托盘文案必须全部存在于 en / zh 基线。
     #[test]
     fn menu_labels_exist_in_both_baselines() {
-        let inputs = Inputs {
-            visible: true,
-            locale: None,
-            power: PowerStatusDto {
-                armed_delay_secs: Some(0),
-                countdown_remaining_secs: Some(1),
-            },
-            icon: AppIconChoice::Default,
-        };
-        for locale in ["en", "zh"] {
-            let model = build(&translator(locale), &inputs, false);
-            for (label, key) in [
-                (model.show_window.as_str(), "trayShowWindow"),
-                (model.pause_all.as_str(), "pauseAll"),
-                (model.resume_all.as_str(), "resumeAll"),
-                (model.restart.as_str(), "trayRestart"),
-                (model.quit.as_str(), "trayExit"),
-                (
-                    model.cancel_shutdown.as_deref().unwrap_or_default(),
-                    "trayCancelShutdown",
-                ),
-            ] {
-                assert_ne!(label, key, "{locale} is missing {key}");
+        for (action, countdown_key, cancel_key) in [
+            (
+                PowerAction::Shutdown,
+                "shutdownCountdown",
+                "trayCancelShutdown",
+            ),
+            (PowerAction::Sleep, "sleepCountdown", "trayCancelSleep"),
+            (PowerAction::Quit, "quitCountdown", "trayCancelQuit"),
+        ] {
+            let inputs = Inputs {
+                visible: true,
+                locale: None,
+                power: PowerStatusDto {
+                    armed_delay_secs: Some(0),
+                    countdown_remaining_secs: Some(1),
+                    action,
+                    ..PowerStatusDto::default()
+                },
+                icon: AppIconChoice::Default,
+            };
+            for locale in ["en", "zh"] {
+                let model = build(&translator(locale), &inputs, false);
+                for (label, key) in [
+                    (model.show_window.as_str(), "trayShowWindow"),
+                    (model.pause_all.as_str(), "pauseAll"),
+                    (model.resume_all.as_str(), "resumeAll"),
+                    (model.restart.as_str(), "trayRestart"),
+                    (model.quit.as_str(), "trayExit"),
+                    (
+                        model.cancel_shutdown.as_deref().unwrap_or_default(),
+                        cancel_key,
+                    ),
+                ] {
+                    assert_ne!(label, key, "{locale} is missing {key}");
+                }
+                assert!(!model.tooltip.contains(countdown_key), "{locale}");
             }
-            assert!(!model.tooltip.contains("shutdownCountdown"), "{locale}");
         }
     }
 

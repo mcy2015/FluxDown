@@ -167,7 +167,7 @@ fn is_non_idempotent_submission(command: &DownloadsCommand) -> bool {
         DownloadsCommand::Create(_)
             | DownloadsCommand::CreateGroup { .. }
             | DownloadsCommand::SubmitTorrentFile { .. }
-            | DownloadsCommand::SeedLocal { .. }
+            | DownloadsCommand::SeedLocal(_)
             | DownloadsCommand::Redownload(..)
     ) || matches!(command, DownloadsCommand::CaptureResolve(params) if params.accepted)
 }
@@ -193,8 +193,8 @@ impl DownloadsPort for AgentDownloadsPort {
             DownloadsCommand::CaptureResolve(params) => {
                 params.request.as_ref().map(|request| request.url.clone())
             }
-            DownloadsCommand::SubmitTorrentFile { path, .. }
-            | DownloadsCommand::SeedLocal { path, .. } => Some(path.clone()),
+            DownloadsCommand::SubmitTorrentFile { path, .. } => Some(path.clone()),
+            DownloadsCommand::SeedLocal(params) => Some(params.path.clone()),
             DownloadsCommand::Redownload(request, _) => Some(request.url.clone()),
             _ => None,
         };
@@ -259,6 +259,18 @@ impl AgentDownloadsPort {
         let client = self.client.clone();
         Box::pin(async move {
             let (method, params) = match command {
+                DownloadsCommand::TaskEditInfo { task_id } => {
+                    let snapshot: fluxdown_protocol::TaskEditSnapshot = client
+                        .call(
+                            method::DAEMON_TASK_EDIT_INFO,
+                            Some(json!({ "taskId": task_id })),
+                        )
+                        .await?;
+                    return Ok(DownloadsResult::TaskEditInfo(Box::new(snapshot)));
+                }
+                DownloadsCommand::EditTask(params) => {
+                    (method::DAEMON_TASK_EDIT, serialize(params)?)
+                }
                 DownloadsCommand::TaskActivity(query) => {
                     let page = client
                         .call(method::DAEMON_TASK_ACTIVITY, Some(query))
@@ -277,8 +289,34 @@ impl AgentDownloadsPort {
                         .await?;
                     return Ok(DownloadsResult::BtStatus(status));
                 }
+                DownloadsCommand::BtFiles { task_id } => {
+                    let files = client
+                        .call(
+                            method::DAEMON_TASK_BT_FILES,
+                            Some(json!({ "taskId": task_id })),
+                        )
+                        .await?;
+                    return Ok(DownloadsResult::BtFiles(files));
+                }
+                DownloadsCommand::Ed2kStatus(params) => {
+                    let status: fluxdown_protocol::Ed2kStatusDto = client
+                        .call(method::DAEMON_TASK_ED2K_STATUS, Some(params))
+                        .await?;
+                    return Ok(DownloadsResult::Ed2kStatus(Box::new(status)));
+                }
+                DownloadsCommand::Ed2kIdCheck => {
+                    let network = client
+                        .call(method::DAEMON_ED2K_ID_CHECK, Some(json!({})))
+                        .await?;
+                    return Ok(DownloadsResult::Ed2kNetwork(network));
+                }
                 DownloadsCommand::BtGuardAddEntry(params) => {
                     (method::DAEMON_BT_GUARD_ENTRIES_ADD, serialize(params)?)
+                }
+                DownloadsCommand::BtGuardBanClient { value } => {
+                    return ban_client(&client, &value)
+                        .await
+                        .map(DownloadsResult::Value);
                 }
                 DownloadsCommand::BtGuardEvidence { ip_group } => {
                     let (entries_params, events_params) = evidence_params(&ip_group);
@@ -319,6 +357,9 @@ impl AgentDownloadsPort {
                 DownloadsCommand::Resume { task_id } => {
                     (method::DAEMON_TASK_RESUME, json!({ "taskId": task_id }))
                 }
+                DownloadsCommand::SaveHtmlResponse { task_id } => {
+                    (method::DAEMON_TASK_SAVE_HTML, json!({ "taskId": task_id }))
+                }
                 DownloadsCommand::Rename { task_id, file_name } => (
                     method::DAEMON_TASK_RENAME,
                     json!({ "taskId": task_id, "fileName": file_name }),
@@ -327,10 +368,50 @@ impl AgentDownloadsPort {
                     method::DAEMON_TASK_CHANGE_URL,
                     serialize(fluxdown_protocol::ChangeTaskUrlParams { task_id, url })?,
                 ),
+                DownloadsCommand::SetProxy { task_id, proxy_url } => (
+                    method::DAEMON_TASK_SET_PROXY,
+                    serialize(fluxdown_protocol::SetTaskProxyParams { task_id, proxy_url })?,
+                ),
                 DownloadsCommand::SetSegments { task_id, segments } => (
                     method::DAEMON_TASK_SET_SEGMENTS,
                     serialize(fluxdown_protocol::SetTaskSegmentsParams { task_id, segments })?,
                 ),
+                DownloadsCommand::SetPiecePicking {
+                    task_id,
+                    sequential,
+                    first_last_pieces_first,
+                } => (
+                    method::DAEMON_TASK_SET_PIECE_PICKING,
+                    serialize(fluxdown_protocol::SetTaskPiecePickingParams {
+                        task_id,
+                        sequential,
+                        first_last_pieces_first,
+                    })?,
+                ),
+                DownloadsCommand::SetFilePriorities(params) => {
+                    (method::DAEMON_TASK_SET_FILE_PRIORITIES, serialize(params)?)
+                }
+                DownloadsCommand::RenameBtFile(params) => {
+                    (method::DAEMON_TASK_RENAME_BT_FILE, serialize(params)?)
+                }
+                DownloadsCommand::RecheckTask { task_id } => {
+                    (method::DAEMON_TASK_RECHECK, json!({ "taskId": task_id }))
+                }
+                DownloadsCommand::MoveStorage(params) => {
+                    (method::DAEMON_TASK_MOVE_STORAGE, serialize(params)?)
+                }
+                DownloadsCommand::SetBtLimits(params) => {
+                    (method::DAEMON_TASK_SET_BT_LIMITS, serialize(params)?)
+                }
+                DownloadsCommand::SetSuperSeeding(params) => {
+                    (method::DAEMON_TASK_SET_SUPER_SEEDING, serialize(params)?)
+                }
+                DownloadsCommand::AddWebSeed(params) => {
+                    (method::DAEMON_TASK_ADD_WEB_SEED, serialize(params)?)
+                }
+                DownloadsCommand::Reannounce { task_id } => {
+                    (method::DAEMON_TASK_REANNOUNCE, json!({ "taskId": task_id }))
+                }
                 DownloadsCommand::VerifyTask { task_id } => {
                     let result = client
                         .call(
@@ -339,6 +420,15 @@ impl AgentDownloadsPort {
                         )
                         .await?;
                     return Ok(DownloadsResult::TaskVerify(result));
+                }
+                DownloadsCommand::HashTask { task_id, algorithm } => {
+                    let result = client
+                        .call(
+                            method::DAEMON_TASK_HASH,
+                            Some(json!({ "taskId": task_id, "algorithm": algorithm })),
+                        )
+                        .await?;
+                    return Ok(DownloadsResult::TaskHash(result));
                 }
                 DownloadsCommand::TorrentShare {
                     task_id,
@@ -366,26 +456,22 @@ impl AgentDownloadsPort {
                         },
                     ));
                 }
-                DownloadsCommand::SeedLocal {
-                    path,
-                    torrent_path,
-                    trackers,
-                    unlimited,
-                } => (
-                    method::DAEMON_TASK_SEED_LOCAL,
-                    serialize(fluxdown_protocol::DaemonSeedLocalParams {
-                        path,
-                        torrent_path,
-                        trackers,
-                        unlimited,
-                    })?,
-                ),
+                DownloadsCommand::SeedLocal(params) => {
+                    (method::DAEMON_TASK_SEED_LOCAL, serialize(*params)?)
+                }
                 DownloadsCommand::Delete {
                     task_id,
                     delete_files,
                 } => (
                     method::DAEMON_TASK_DELETE,
                     json!({ "taskId": task_id, "deleteFiles": delete_files }),
+                ),
+                DownloadsCommand::ClearTaskFile { task_id } => {
+                    (method::DAEMON_TASK_CLEAR_FILE, json!({ "taskId": task_id }))
+                }
+                DownloadsCommand::RestartMissingFile { task_id } => (
+                    method::DAEMON_TASK_RESTART_FILE,
+                    json!({ "taskId": task_id }),
                 ),
                 DownloadsCommand::PauseMany { task_ids } => (
                     method::DAEMON_TASK_PAUSE_MANY,
@@ -402,6 +488,15 @@ impl AgentDownloadsPort {
                     method::DAEMON_TASK_DELETE_MANY,
                     json!({ "taskIds": task_ids, "deleteFiles": delete_files }),
                 ),
+                DownloadsCommand::CleanUnfinished { task_ids } => {
+                    let deleted: usize = client
+                        .call(
+                            method::DAEMON_TASK_CLEAN_UNFINISHED,
+                            Some(json!({ "taskIds": task_ids })),
+                        )
+                        .await?;
+                    return Ok(DownloadsResult::CleanedUnfinished(deleted));
+                }
                 DownloadsCommand::PauseAll => (method::DAEMON_TASK_PAUSE_ALL, json!({})),
                 DownloadsCommand::ResumeAll => (method::DAEMON_TASK_RESUME_ALL, json!({})),
                 DownloadsCommand::IgnorePluginRetry { task_id } => (
@@ -412,12 +507,15 @@ impl AgentDownloadsPort {
                     (method::DAEMON_QUEUE_BOOST, json!({ "id": task_id }))
                 }
                 DownloadsCommand::Redownload(request, task_id) => {
-                    client
-                        .call::<Value, Value>(
-                            method::DAEMON_TASK_DELETE,
-                            Some(json!({ "taskId": task_id, "deleteFiles": true })),
+                    let recreate: bool = client
+                        .call(
+                            method::DAEMON_TASK_RESTART_FILE,
+                            Some(json!({ "taskId": task_id, "recreateIfPresent": true })),
                         )
                         .await?;
+                    if !recreate {
+                        return Ok(DownloadsResult::Unit);
+                    }
                     (
                         method::DAEMON_TASK_CREATE,
                         serialize(fluxdown_protocol::DaemonCreateTaskParams {
@@ -578,6 +676,10 @@ impl AgentDownloadsPort {
                     method::DAEMON_LINK_PROBE,
                     serialize(fluxdown_protocol::LinkProbeParams { url })?,
                 ),
+                DownloadsCommand::DefaultFileExists { file_name } => (
+                    method::DAEMON_FS_DEFAULT_FILE_EXISTS,
+                    json!({ "fileName": file_name }),
+                ),
                 DownloadsCommand::RemoteDispatch(params) => {
                     (method::AGENT_REMOTE_DISPATCH, serialize(params)?)
                 }
@@ -586,6 +688,12 @@ impl AgentDownloadsPort {
                 }
                 DownloadsCommand::RemoteCommand(params) => {
                     (method::AGENT_REMOTE_COMMAND, serialize(params)?)
+                }
+                DownloadsCommand::RemoteCommandMany(params) => {
+                    let result: fluxdown_protocol::RemoteCommandManyResult = client
+                        .call(method::AGENT_REMOTE_COMMAND_MANY, Some(params))
+                        .await?;
+                    return remote_many_outcome(result);
                 }
                 // Windows 由前台界面进程拉起一次性 agent 打开，系统才会把窗口置前（见 shell_open）。
                 #[cfg(windows)]
@@ -668,6 +776,17 @@ fn evidence_params(
     )
 }
 
+/// `agent.remote.commandMany` 结果 → 命令结果：全部成功为 `Unit`；有失败时以第一条失败的错误
+/// 返回（页面横幅按其 `reason` 给出原因；已成功的行由 agent 投影即时更新）。
+fn remote_many_outcome(
+    result: fluxdown_protocol::RemoteCommandManyResult,
+) -> Result<DownloadsResult, fluxdown_protocol::RpcErrorData> {
+    match result.failed.into_iter().next() {
+        Some(failure) => Err(failure.error),
+        None => Ok(DownloadsResult::Unit),
+    }
+}
+
 fn internal_error() -> fluxdown_protocol::RpcErrorData {
     fluxdown_protocol::RpcErrorData::new(fluxdown_protocol::ApplicationErrorCode::Internal, false)
 }
@@ -732,6 +851,51 @@ mod evidence_params_tests {
         assert_eq!(entries.contains_ip.as_deref(), Some("2001:db8::/64"));
         assert!(entries.query.is_none());
         assert_eq!(events.ip_group.as_deref(), Some("2001:db8::/64"));
+    }
+}
+
+#[cfg(test)]
+mod remote_many_tests {
+    use fluxdown_protocol::{
+        ApplicationErrorCode, ErrorReason, RemoteCommandFailure, RemoteCommandManyResult,
+        RpcErrorData,
+    };
+    use fluxdown_ui_downloads::DownloadsResult;
+
+    use super::remote_many_outcome;
+
+    #[test]
+    fn all_succeeded_is_unit() {
+        let result = RemoteCommandManyResult {
+            succeeded: vec!["a".to_owned(), "b".to_owned()],
+            failed: Vec::new(),
+        };
+        assert!(matches!(
+            remote_many_outcome(result),
+            Ok(DownloadsResult::Unit)
+        ));
+    }
+
+    #[test]
+    fn first_failure_becomes_the_command_error() {
+        let gone = RpcErrorData::new(ApplicationErrorCode::NotFound, false)
+            .with_reason(ErrorReason::RemoteTaskGone);
+        let offline = RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+            .with_reason(ErrorReason::TargetDeviceOffline);
+        let result = RemoteCommandManyResult {
+            succeeded: vec!["a".to_owned()],
+            failed: vec![
+                RemoteCommandFailure {
+                    task_id: "b".to_owned(),
+                    error: gone.clone(),
+                },
+                RemoteCommandFailure {
+                    task_id: "c".to_owned(),
+                    error: offline,
+                },
+            ],
+        };
+        assert!(matches!(remote_many_outcome(result), Err(error) if error == gone));
     }
 }
 
@@ -802,5 +966,52 @@ mod tests {
     fn torrent_without_form_options_omits_them() {
         let params = torrent_file_params("/tmp/a.torrent".to_owned(), true, None, None, None);
         assert_eq!(params, json!({ "path": "/tmp/a.torrent", "silent": true }));
+    }
+}
+
+/// 读最新配置 → 追加名字封禁规则 → 带版本写回；版本冲突时重取重放。
+async fn ban_client(
+    client: &AgentClient,
+    value: &str,
+) -> Result<Value, fluxdown_protocol::RpcErrorData> {
+    use fluxdown_protocol::{ApplicationErrorCode, DaemonConfigPatch, DaemonConfigSnapshot};
+    use fluxdown_ui_downloads::{BanClientEdit, CLIENT_RULES_KEY, append_ban_client_rule};
+    const MAX_CONFLICT_RETRIES: usize = 3;
+    let mut conflicts = 0;
+    loop {
+        let snapshot: DaemonConfigSnapshot = client
+            .call(method::DAEMON_CONFIG_GET, Some(json!({})))
+            .await?;
+        let current = snapshot
+            .values
+            .get(CLIENT_RULES_KEY)
+            .map_or("", String::as_str);
+        let next = match append_ban_client_rule(current, value) {
+            BanClientEdit::Added(next) => next,
+            BanClientEdit::Exists => return Ok(Value::Bool(false)),
+            BanClientEdit::Full => {
+                return Err(fluxdown_protocol::RpcErrorData::new(
+                    ApplicationErrorCode::InvalidArgument,
+                    false,
+                ));
+            }
+        };
+        let patch = DaemonConfigPatch {
+            expected_revision: snapshot.revision,
+            values: std::collections::BTreeMap::from([(CLIENT_RULES_KEY.to_owned(), next)]),
+        };
+        match client
+            .call::<_, Value>(method::DAEMON_CONFIG_PATCH, Some(patch))
+            .await
+        {
+            Ok(_) => return Ok(Value::Bool(true)),
+            Err(error)
+                if error.code == ApplicationErrorCode::Conflict
+                    && conflicts < MAX_CONFLICT_RETRIES =>
+            {
+                conflicts += 1;
+            }
+            Err(error) => return Err(error),
+        }
     }
 }

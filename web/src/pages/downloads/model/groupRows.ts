@@ -1,3 +1,6 @@
+import { fileKindOf } from '../../../lib/icon-pack/pack'
+import { flattenDirectories } from './directoryTree'
+import type { DirectoryItem, DirectoryKind } from './directoryTree'
 // 任务表可见行管线（纯函数）：在行引擎「排序 + 行顺序保持 + 侧栏筛选 + 搜索」之后，把任务组并成「文件夹行」、
 // 按分组方式分桶、展开成员 / 目录行，并给出选择用的可见任务序列。与 GPUI 的同名管线逐条对齐
 // （规格：任务组文件夹行 §1 / §2）。
@@ -13,6 +16,39 @@ export interface BucketInfo {
   key: string
   label: string
   order: number
+}
+
+// Keep in sync with desktop series_title; both run series_title_cases.json.
+const episodeMarker = /(?:[ ._[\]()-][Ss][0-9]{2}[Ee][0-9]{2,3}|第[0-9]{1,3}[话話集])(?:$|[ ._[\]()-])| - [0-9]{2,3}(?:[Vv][0-9]{1,2})?(?: +[Ee][Nn][Dd])?(?: *(?:\[[^\]]*\]|\([^)]*\)))*$/
+const subtitleExtension = /\.(?:ass|ssa|srt|vtt)$/i
+const subtitleLanguageSuffix = /\.[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8}){0,2}$/
+const subtitleFlags = /(?:\.(?:forced|default|sdh|cc|hi))+$/i
+
+function subtitleStem(stem: string): string {
+  const unflagged = stem.replace(subtitleFlags, '')
+  if (fileKindOf(unflagged) === 'video') return unflagged.slice(0, unflagged.lastIndexOf('.'))
+  const base = unflagged.replace(subtitleLanguageSuffix, '')
+  return base !== unflagged && fileKindOf(base) === 'video' ? base.slice(0, base.lastIndexOf('.')) : base
+}
+
+export function contentBucket(view: DownloadTaskView): BucketInfo | null {
+  const name = view.name.slice(Math.max(view.name.lastIndexOf('/'), view.name.lastIndexOf('\\')) + 1)
+    .replace(/^ *(?:\[[^\]]*\] *)*/, '')
+  let stem = name
+  if (name.includes(' - ')) {
+    if (subtitleExtension.test(name)) {
+      stem = subtitleStem(name.slice(0, name.lastIndexOf('.')))
+    } else if (/\.nfo$/i.test(name) || fileKindOf(name) === 'video') {
+      stem = name.slice(0, name.lastIndexOf('.'))
+    }
+  }
+  const match = episodeMarker.exec(stem)
+  if (match === null) return null
+  const label = stem.slice(0, match.index).replace(/^[ ._-]+|[ ._-]+$/g, '')
+  if (label === '') return null
+  const folded = label.toLowerCase()
+  const key = view.source === 'remote' ? `content:remote:${view.toDevice}\u0000${folded}` : `content:local:${folded}`
+  return { key, label, order: 0 }
 }
 
 /** 分组方式的桶标题行。 */
@@ -48,13 +84,11 @@ export interface MemberRow {
   type: 'member'
   key: RowKey
   row: TaskRow
-  depth: 1 | 2
+  depth: number
 }
 
-/** 展开组内的目录分段行（平铺，显示完整相对路径）。 */
 export interface DirRow {
   type: 'dir'
-  /** `d:<groupId>\0<path>`。 */
   key: string
   groupId: string
   path: string
@@ -63,8 +97,19 @@ export interface DirRow {
   collapsed: boolean
 }
 
-/** 表格可见行：顶层任务行（引擎持有的稳定行对象）、桶标题、组行及其展开内容。 */
-export type VisibleRow = TaskRow | BucketRow | GroupFolderRow | MemberRow | DirRow
+export interface DirectoryHeaderRow {
+  type: 'directory'
+  directoryKind: DirectoryKind
+  key: string
+  label: string
+  path: string
+  depth: number
+  count: number
+  collapsed: boolean
+}
+
+/** 表格可见行：顶层任务行（引擎持有的稳定行对象）、分桶、目录标题、组行及其展开内容。 */
+export type VisibleRow = TaskRow | BucketRow | GroupFolderRow | MemberRow | DirRow | DirectoryHeaderRow
 
 /**
  * 划选覆盖的任务键：闭区间 `[from, to]` 内的任务行 / 成员行，以及落在区间内的组行的全部成员
@@ -102,6 +147,26 @@ export function keysInVisualSpan(rows: readonly VisibleRow[], from: number, to: 
   return keys
 }
 
+export function selectedTaskViewsInOrder(
+  rows: readonly VisibleRow[],
+  sortedTasks: readonly TaskRow[],
+  selected: ReadonlySet<RowKey>,
+): DownloadTaskView[] {
+  const remaining = new Set(selected)
+  const result: DownloadTaskView[] = []
+  const add = (row: TaskRow) => {
+    if (remaining.delete(row.key)) result.push(row.view)
+  }
+  for (const row of rows) {
+    if (remaining.size === 0) break
+    if (row.type === 'task') add(row)
+    else if (row.type === 'group') row.orderedRows().forEach(add)
+  }
+  // Collapsing a bucket or directory does not clear its selection.
+  if (remaining.size > 0) for (const row of sortedTasks) add(row)
+  return result
+}
+
 export const groupRowKey = (groupId: string): string => `g:${groupId}`
 
 /** 目录折叠状态的集合键。 */
@@ -113,8 +178,8 @@ export interface VisibleRowsInput {
   groups: readonly GroupDto[]
   /** 当前排序比较器（与引擎同一个）。 */
   compare: (left: DownloadTaskView, right: DownloadTaskView) => number
-  /** null = 不分组。组行传入其通过成员的视图，供「类型」这种不能直接用代理视图的分桶使用。 */
-  bucketOf: ((view: DownloadTaskView, groupMembers: readonly DownloadTaskView[] | null) => BucketInfo) | null
+  /** Null callback disables grouping; a null result leaves that entity outside any named bucket. */
+  bucketOf: ((view: DownloadTaskView, groupMembers: readonly DownloadTaskView[] | null) => BucketInfo | null) | null
   /** 已折叠的桶键。 */
   collapsedBuckets: ReadonlySet<string>
   /** 运行期展开的组。 */
@@ -262,8 +327,13 @@ export function buildVisibleRows(input: VisibleRowsInput): VisibleRows {
     buckets.push({ info: null, entities, count: 0 })
   } else {
     const byKey = new Map<string, Bucket>()
+    const ungrouped: Entity[] = []
     for (const entity of entities) {
       const info = input.bucketOf(entity.view, membersOf.get(entity) ?? null)
+      if (info === null) {
+        ungrouped.push(entity)
+        continue
+      }
       let bucket = byKey.get(info.key)
       if (bucket === undefined) {
         bucket = { info, entities: [], count: 0 }
@@ -278,6 +348,7 @@ export function buildVisibleRows(input: VisibleRowsInput): VisibleRows {
       const right = b.info as BucketInfo
       return left.order - right.order || (left.label < right.label ? -1 : left.label > right.label ? 1 : 0)
     })
+    if (ungrouped.length > 0) buckets.push({ info: null, entities: ungrouped, count: 0 })
   }
 
   // 6. 展开：组行后紧跟 flatten 出的成员行 / 目录行。
@@ -341,6 +412,57 @@ export function buildVisibleRows(input: VisibleRowsInput): VisibleRows {
       return keys
     },
   }
+}
+
+/** Reorder top-level entities into the shared directory tree while keeping group rows atomic. */
+export function groupRowsByDirectory(
+  rows: readonly VisibleRow[],
+  items: readonly DirectoryItem[],
+  collapsed: ReadonlySet<string>,
+): VisibleRow[] {
+  const spans: VisibleRow[][] = []
+  for (let cursor = 0; cursor < rows.length;) {
+    const row = rows[cursor]
+    if (!row) {
+      cursor += 1
+      continue
+    }
+    if (row.type === 'bucket') {
+      cursor += 1
+      continue
+    }
+    const span: VisibleRow[] = [row]
+    cursor += 1
+    if (row.type === 'group') {
+      while (cursor < rows.length) {
+        const child = rows[cursor]
+        if (!child || child.type === 'task' || child.type === 'group' || child.type === 'bucket') break
+        span.push(child)
+        cursor += 1
+      }
+    }
+    spans.push(span)
+  }
+  const tree = flattenDirectories(items, (key) => collapsed.has(key))
+  const result: VisibleRow[] = []
+  for (const row of tree) {
+    if (row.kind === 'header') {
+      result.push({
+        type: 'directory',
+        directoryKind: row.directoryKind,
+        key: row.key,
+        label: row.label,
+        path: row.path,
+        depth: row.depth,
+        count: row.count,
+        collapsed: collapsed.has(row.key),
+      })
+    } else {
+      const span = spans[row.index]
+      if (span) result.push(...span)
+    }
+  }
+  return result
 }
 
 /**

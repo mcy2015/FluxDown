@@ -22,11 +22,20 @@ extension ErrorCodeDto {
     }
 }
 
+extension PluginDiagnosticDto {
+    var domain: PluginDiagnostic {
+        PluginDiagnostic(kind: kind, path: path, line: line, column: column)
+    }
+}
+
 extension FluxError {
     var domain: HostError {
         switch self {
-        case let .Rpc(code, reason, retryable, detail):
-            HostError(code.domain, reason: reason, retryable: retryable, message: detail)
+        case let .Rpc(code, reason, retryable, detail, pluginDiagnostic):
+            HostError(
+                code.domain, reason: reason, retryable: retryable, message: detail,
+                pluginDiagnostic: pluginDiagnostic?.domain
+            )
         case let .Transport(detail):
             HostError(.unavailable, retryable: true, message: detail)
         case .Closed:
@@ -43,7 +52,12 @@ func hostError(_ error: any Error) -> HostError {
 }
 
 extension HostErrorDto {
-    var domain: HostError { HostError(code.domain, reason: reason, retryable: retryable, message: message) }
+    var domain: HostError {
+        HostError(
+            code.domain, reason: reason, retryable: retryable, message: message,
+            pluginDiagnostic: pluginDiagnostic?.domain
+        )
+    }
 }
 
 extension TaskDto {
@@ -69,7 +83,12 @@ extension TaskDto {
             uploadedBytes: uploadedBytes,
             seedingStatus: SeedingStatus(wire: seedingStatus),
             seedingMessage: seedingMessage,
-            seedingTimeSecs: seedingTimeSecs
+            seedingTimeSecs: seedingTimeSecs,
+            btSequential: btSequential,
+            btFirstLastPiecesFirst: btFirstLastPiecesFirst,
+            btDownloadLimitBps: btDownloadLimitBps,
+            seedUploadLimitBps: seedUploadLimitBps,
+            btSuperSeeding: btSuperSeeding
         )
     }
 }
@@ -90,7 +109,8 @@ extension TaskRuntimeDto {
                     downloadedBytes: $0.downloadedBytes,
                     active: $0.active
                 )
-            }
+            },
+            hlsFragments: hlsFragments.map { HlsFragmentProgress(written: $0.written, total: $0.total) }
         )
     }
 }
@@ -163,8 +183,8 @@ extension SelectionKindDto {
         switch self {
         case let .hls(options):
             .hls(options.map { HlsOption(index: $0.index, bandwidth: $0.bandwidth, width: $0.width, height: $0.height) })
-        case let .bt(files):
-            .bt(files.map { BtFile(index: $0.index, path: $0.path, size: $0.size) })
+        case let .bt(files, saveDir):
+            .bt(files.map { BtFile(index: $0.index, path: $0.path, size: $0.size) }, saveDir: saveDir)
         case let .variant(options):
             .variant(options.map {
                 VariantOption(
@@ -199,7 +219,7 @@ extension SelectionOutcomeDto {
     var domain: SelectionOutcome {
         switch self {
         case let .hls(index): .hls(index: index)
-        case let .bt(indices): .bt(indices: indices)
+        case let .bt(indices, saveDir, customName): .bt(indices: indices, saveDir: saveDir, customName: customName)
         case let .variant(index): .variant(index: index)
         case let .fileExists(action): .fileExists(action: action.domain)
         case let .plugin(identity, remember): .plugin(identity: identity, remember: remember)
@@ -212,7 +232,7 @@ extension SelectionOutcome {
     var dto: SelectionOutcomeDto {
         switch self {
         case let .hls(index): .hls(index: index)
-        case let .bt(indices): .bt(indices: indices)
+        case let .bt(indices, saveDir, customName): .bt(indices: indices, saveDir: saveDir, customName: customName)
         case let .variant(index): .variant(index: index)
         case let .fileExists(action): .fileExists(action: action.dto)
         case let .plugin(identity, remember): .plugin(identity: identity, remember: remember)

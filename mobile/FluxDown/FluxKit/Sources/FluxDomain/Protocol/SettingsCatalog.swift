@@ -67,12 +67,16 @@ public enum SettingsCatalog {
 
     public static let fileExistsBehaviors = ["rename", "overwrite", "skip", "ask"]
     public static let fileMissingActions = ["keep", "delete"]
+    public static let hashAlgorithms = ["md5", "sha1", "sha256", "sha512"]
     public static let btSeedTimeUnits = ["minutes", "hours", "days"]
     public static let btSeedLimitOperators = ["or", "and"]
     public static let btSeedThenActions = ["stop", "delete", "delete_files"]
     public static let btGuardModes = ["off", "observe", "enforce"]
     public static let btGuardDownloadingActions = ["observe", "throttle", "choke", "ban"]
     public static let btMseModes = ["disabled", "enabled", "forced"]
+    public static let btPieceOrders = ["rarest", "sequential"]
+    public static let btUtpCongestions = ["ledbat", "cubic"]
+    public static let btProxySources = ["manual", "system"]
     public static let proxyModes = ["none", "system", "manual", "auto"]
     public static let proxyTypes = ["http", "https", "socks4", "socks5"]
     public static let themeModes = ["system", "light", "dark"]
@@ -84,6 +88,7 @@ public enum SettingsCatalog {
         daemon("default_save_dir", .text, ""),
         daemon("default_segments", .integer(min: 0, max: 512), "0"),
         daemon("auto_max_connections", .integer(min: 0, max: 128), "16"),
+        daemon("cdn_crowd_enabled", .bool, "true"),
         daemon("cdn_multi_enabled", .bool, "false"),
         daemon("cdn_max_nodes", .integer(min: 0, max: 8), "0"),
         daemon("multi_nic_enabled", .bool, "false"),
@@ -97,11 +102,15 @@ public enum SettingsCatalog {
         daemon("dedup_same_url", .bool, "false"),
         daemon("file_exists_behavior", .choice(fileExistsBehaviors), "rename"),
         daemon("file_missing_action", .choice(fileMissingActions), "keep"),
-        daemon("completed_record_retention_days", .integer(min: 0, max: 3650), "0"),
+        daemon("completed_record_retention_days", .integer(min: -1, max: 3650), "0"),
         daemon("idle_file_scan", .bool, "false"),
+        daemon("hash_after_download", .bool, "false"),
+        daemon("hash_algorithm", .choice(hashAlgorithms), "sha256"),
         daemon("global_user_agent", .text, ""),
+        daemon("site_request_headers", .text, ""),
         daemon("default_queue_id", .text, ""),
         daemon("domain_conn_caps", .readOnly, ""),
+        daemon("data_epoch", .readOnly, ""),
         // BT
         daemon("bt_enabled", .bool, "true"),
         daemon("bt_enable_dht", .bool, "true"),
@@ -110,7 +119,26 @@ public enum SettingsCatalog {
         daemon("bt_port_start", .integer(min: 1, max: 65_535), "6881"),
         daemon("bt_port_end", .integer(min: 1, max: 65_535), "6891"),
         daemon("bt_mse_mode", .choice(btMseModes), "enabled"),
+        daemon("bt_upload_slots", .integer(min: 0, max: 512), "0"),
+        // BT 连接（设备本地，不进云同步目录）
+        daemon("bt_enable_lsd", .bool, "true"),
+        daemon("bt_utp_congestion", .choice(btUtpCongestions), "ledbat"),
+        daemon("bt_max_connections", .integer(min: 0, max: 65_535), "0"),
+        daemon("bt_max_connections_per_torrent", .integer(min: 1, max: 4096), "512"),
+        daemon("bt_enable_webseed", .bool, "true"),
+        daemon("bt_announce_all_tiers", .bool, "true"),
+        daemon("bt_announce_all_trackers", .bool, "true"),
+        daemon("bt_proxy_enabled", .bool, "false"),
+        daemon("bt_proxy_source", .choice(btProxySources), "manual"),
+        daemon("bt_proxy_peers", .bool, "true"),
+        daemon("bt_i2p_enabled", .bool, "false"),
+        daemon("bt_i2p_sam_host", .text, "127.0.0.1"),
+        daemon("bt_i2p_sam_port", .integer(min: 1, max: 65_535), "7656"),
+        daemon("bt_i2p_mixed", .bool, "false"),
         daemon("bt_custom_trackers", .text, ""),
+        daemon("bt_piece_order", .choice(btPieceOrders), "rarest"),
+        daemon("bt_first_last_pieces_first", .bool, "false"),
+        daemon("bt_selection_auto_default", .bool, "true"),
         daemon("bt_tracker_sub_enabled", .bool, "true"),
         daemon("bt_tracker_sub_urls", .text, ""),
         daemon("bt_tracker_sub_cache", .readOnly, ""),
@@ -132,9 +160,9 @@ public enum SettingsCatalog {
         daemon("bt_guard_rule_rerequest", .choice(btGuardModes), "observe"),
         daemon("bt_guard_rule_rewind", .choice(btGuardModes), "observe"),
         daemon("bt_guard_rule_lag", .choice(btGuardModes), "observe"),
-        daemon("bt_guard_rule_fingerprint", .choice(btGuardModes), "observe"),
+        daemon("bt_guard_rule_fingerprint", .choice(btGuardModes), "enforce"),
         daemon("bt_guard_cloud_mode", .choice(btGuardModes), "observe"),
-        daemon("bt_guard_excess_ratio_pct", .integer(min: 110, max: 1000), "200"),
+        daemon("bt_guard_excess_ratio_pct", .integer(min: 110, max: 2000), "200"),
         daemon("bt_guard_min_torrent_mib", .integer(min: 0, max: 1_048_576), "64"),
         daemon("bt_guard_rewind_tolerance_pct", .integer(min: 0, max: 100), "7"),
         daemon("bt_guard_throttle_kib", .integer(min: 1, max: 1_048_576), "32"),
@@ -145,6 +173,7 @@ public enum SettingsCatalog {
         daemon("bt_guard_skip_lan", .bool, "true"),
         daemon("bt_guard_ipv6_prefix", .integer(min: 48, max: 128), "64"),
         daemon("bt_guard_filter_urls", .text, ""),
+        daemon("bt_guard_client_rules", .text, ""),
         daemon("bt_guard_cloud_enabled", .bool, "true"),
         daemon("bt_guard_report_enabled", .bool, "false"),
         // ED2K
@@ -157,6 +186,8 @@ public enum SettingsCatalog {
         daemon("ed2k_server_sub_cache", .readOnly, ""),
         daemon("ed2k_server_sub_updated_at", .readOnly, "0"),
         daemon("ed2k_nodes_dat_url", .text, ""),
+        daemon("ed2k_nodes_dat_count", .readOnly, "0"),
+        daemon("ed2k_nodes_dat_updated_at", .readOnly, "0"),
         // 代理
         daemon("proxy_mode", .choice(proxyModes), "none"),
         daemon("proxy_type", .choice(proxyTypes), "http"),
@@ -164,6 +195,12 @@ public enum SettingsCatalog {
         daemon("proxy_port", .text, ""),
         daemon("proxy_username", .text, ""),
         daemon("proxy_password", .text, ""),
+        daemon("proxy_protocol_http", .text, ""),
+        daemon("proxy_protocol_ftp", .text, ""),
+        daemon("proxy_protocol_hls", .text, ""),
+        daemon("proxy_protocol_dash", .text, ""),
+        daemon("proxy_protocol_bt", .text, ""),
+        daemon("proxy_protocol_ed2k", .text, ""),
         daemon("proxy_no_list", .text, ""),
         daemon("proxy_rules", .text, ""),
         // Webhook / 组件 / 日志
@@ -197,8 +234,11 @@ public enum SettingsCatalog {
         pref("download.remember_last_save_dir", .bool, "false"),
         pref("download.notify_on_complete", .bool, "true"),
         pref("download.silent_download", .bool, "false"),
+        pref("download.silent_auto_category", .bool, "true"),
         pref("download.silent_skip_selection", .bool, "false"),
         pref("download.keep_awake", .bool, "false"),
+        // 主机诊断（本机，不同步）
+        pref("diagnostics.log_level", .choice(["auto", "debug", "info", "warn", "error"]), "auto"),
     ]
 
     private static let index: [String: SettingField] = {
@@ -214,8 +254,8 @@ public enum SettingsCatalog {
 
     // MARK: 云同步目录
 
-    /// 偏好 / agent 所有、参与云同步的键（`SYNC_SETTING_SPECS` 中 owner ≠ Daemon，不含集合范围键）。
-    public static let syncedPreferenceKeys: Set<String> = [
+    /// 第 1 代偏好 / agent 所有、参与云同步的键（`SYNC_SETTING_SPECS` 中 owner ≠ Daemon，不含集合范围键）。
+    private static let generation1PreferenceKeys: Set<String> = [
         "appearance.theme_mode", "appearance.dark_theme", "appearance.light_theme",
         "appearance.color_scheme", "appearance.custom_color",
         "general.locale", "general.update_channel", "general.auto_check_update",
@@ -229,11 +269,20 @@ public enum SettingsCatalog {
         "custom_categories",
     ]
 
+    /// 第 2 代偏好同步键。
+    private static let generation2PreferenceKeys: Set<String> = [
+        "download.user_agent_presets", "desktop.shortcuts.app", "desktop.shortcuts.global",
+        "desktop.notify_on_fail", "desktop.sound.task_started", "desktop.sound.task_completed",
+        "desktop.sound.task_failed", "desktop.sound.queue_started", "desktop.sound.queue_finished",
+    ]
+
+    public static let syncedPreferenceKeys: Set<String> = generation1PreferenceKeys.union(generation2PreferenceKeys)
+
     /// 自定义主题集合的范围键：只承载分组 / 本机专属开关，从不承载值（逐主题键 `appearance.custom_themes.<id>`）。
     public static let customThemesScopeKey = "appearance.custom_themes"
 
-    /// daemon 存储键 → 云同步键（`SYNC_SETTING_SPECS` 中 owner = Daemon，29 项）。
-    public static let daemonSyncNames: [String: String] = [
+    /// 第 1 代 daemon 存储键 → 云同步键。
+    private static let generation1DaemonSyncNames: [String: String] = [
         "max_concurrent_tasks": "download.max_concurrent_tasks",
         "default_segments": "download.default_segments",
         "auto_max_connections": "download.auto_max_connections",
@@ -250,6 +299,8 @@ public enum SettingsCatalog {
         "bt_enable_upnp": "bt.enable_upnp",
         "bt_enable_utp": "bt.enable_utp",
         "bt_custom_trackers": "bt.custom_trackers",
+        "bt_piece_order": "bt.piece_order",
+        "bt_first_last_pieces_first": "bt.first_last_pieces_first",
         "bt_tracker_sub_enabled": "bt.tracker_sub_enabled",
         "bt_tracker_sub_urls": "bt.tracker_sub_urls",
         "bt_seed_ratio_limit": "bt.seed_ratio_limit",
@@ -277,12 +328,78 @@ public enum SettingsCatalog {
         "bt_guard_skip_lan": "bt.guard.skip_lan",
         "bt_guard_ipv6_prefix": "bt.guard.ipv6_prefix",
         "bt_guard_filter_urls": "bt.guard.filter_urls",
+        "bt_guard_client_rules": "bt.guard.client_rules",
         "bt_guard_cloud_enabled": "bt.guard.cloud_enabled",
         "ed2k_enable_kad": "ed2k.enable_kad",
         "ed2k_enable_upnp": "ed2k.enable_upnp",
         "ed2k_server_list": "ed2k.server_list",
         "ed2k_server_sub_enabled": "ed2k.server_sub_enabled",
         "ed2k_server_sub_urls": "ed2k.server_sub_urls",
+    ]
+
+    /// 第 2 代 daemon 同步键。
+    private static let generation2DaemonSyncNames: [String: String] = [
+        // 第 2 代（值类型按 daemon 配置目录：bool / 整数 / 枚举 / 文本；`proxy_port` 为文本）
+        "file_exists_behavior": "download.file_exists_behavior",
+        "file_missing_action": "download.file_missing_action",
+        "dedup_same_url": "download.dedup_same_url",
+        "hash_after_download": "download.hash_after_download",
+        "hash_algorithm": "download.hash_algorithm",
+        "completed_record_retention_days": "download.completed_record_retention_days",
+        "upload_limit_bytes": "download.upload_limit_bytes",
+        "component_mirror_base": "general.component_mirror_base",
+        "bt_enable_lsd": "bt.enable_lsd",
+        "bt_enable_webseed": "bt.enable_webseed",
+        "bt_announce_all_tiers": "bt.announce_all_tiers",
+        "bt_announce_all_trackers": "bt.announce_all_trackers",
+        "bt_selection_auto_default": "bt.selection_auto_default",
+        "bt_seed_enabled": "bt.seed_enabled",
+        "bt_auto_reseed": "bt.auto_reseed",
+        "bt_mse_mode": "bt.mse_mode",
+        "bt_utp_congestion": "bt.utp_congestion",
+        "bt_seed_time_limit_unit": "bt.seed_time_limit_unit",
+        "bt_seed_inactive_time_limit_unit": "bt.seed_inactive_time_limit_unit",
+        "bt_upload_slots": "bt.upload_slots",
+        "bt_max_connections": "bt.max_connections",
+        "bt_max_connections_per_torrent": "bt.max_connections_per_torrent",
+        "bt_proxy_enabled": "bt.proxy_enabled",
+        "bt_proxy_peers": "bt.proxy_peers",
+        "bt_proxy_source": "bt.proxy_source",
+        "bt_i2p_enabled": "bt.i2p_enabled",
+        "bt_i2p_mixed": "bt.i2p_mixed",
+        "proxy_mode": "proxy.mode",
+        "proxy_type": "proxy.type",
+        "proxy_host": "proxy.host",
+        "proxy_port": "proxy.port",
+        "proxy_username": "proxy.username",
+        "proxy_no_list": "proxy.no_list",
+        "proxy_protocol_http": "proxy.protocol_http",
+        "proxy_protocol_ftp": "proxy.protocol_ftp",
+        "proxy_protocol_hls": "proxy.protocol_hls",
+        "proxy_protocol_dash": "proxy.protocol_dash",
+        "proxy_protocol_bt": "proxy.protocol_bt",
+        "proxy_protocol_ed2k": "proxy.protocol_ed2k",
+        "proxy_rules": "proxy.rules",
+    ]
+
+    /// daemon 存储键 → 云同步键（`SYNC_SETTING_SPECS` 中 owner = Daemon，含第 2 代 40 项）。
+    public static let daemonSyncNames: [String: String] =
+        generation1DaemonSyncNames.merging(generation2DaemonSyncNames) { first, _ in first }
+
+    /// 第 2 代新增的同步目录键（daemon + 偏好）。旧主机（不支持 `agent.sync.scope`）的目录没有它们：
+    /// 分组回退只列第 1 代键，写入走 `daemon.config.patch`（旧主机 `agent.preferences.patch` 会把它们当本机偏好存走）。
+    public static let generation2SyncKeys: Set<String> =
+        Set(generation2DaemonSyncNames.values).union(generation2PreferenceKeys)
+
+    /// 默认本机专属的第 2 代同步键（`default_synced = false`：设备相关，用户可在同步范围里开启）。
+    /// 它们仍在同步目录里，写入必须走偏好通道；行标题的 ☁︎ 只标默认参与同步的键。
+    public static let defaultLocalSyncKeys: Set<String> = [
+        "desktop.shortcuts.app", "desktop.shortcuts.global",
+        "bt.upload_slots", "bt.max_connections", "bt.max_connections_per_torrent", "bt.proxy_enabled",
+        "bt.proxy_peers", "bt.proxy_source", "bt.i2p_enabled", "bt.i2p_mixed",
+        "proxy.mode", "proxy.type", "proxy.host", "proxy.port", "proxy.username", "proxy.no_list",
+        "proxy.protocol_http", "proxy.protocol_ftp", "proxy.protocol_hls", "proxy.protocol_dash",
+        "proxy.protocol_bt", "proxy.protocol_ed2k", "proxy.rules",
     ]
 
     /// 同步键名 → daemon 存储键（反查）。
@@ -292,9 +409,16 @@ public enum SettingsCatalog {
         return map
     }()
 
-    /// 该键（daemon 存储键或偏好键）是否参与云同步（行标题后显示 ☁︎）。
+    /// 该键（daemon 存储键或偏好键）是否默认参与云同步（行标题后显示 ☁︎；默认本机专属项不标）。
     public static func isSynced(_ key: String) -> Bool {
-        daemonSyncNames[key] != nil || syncedPreferenceKeys.contains(key) || isCustomThemeKey(key)
+        if let name = daemonSyncNames[key] { return !defaultLocalSyncKeys.contains(name) }
+        return (syncedPreferenceKeys.contains(key) && !defaultLocalSyncKeys.contains(key)) || isCustomThemeKey(key)
+    }
+
+    /// 设置键（daemon 存储键或偏好键）对应的云同步目录键；不在同步目录里为空（设置行不显示云标记）。
+    public static func syncKeys(for key: String) -> [String] {
+        if let name = daemonSyncNames[key] { return [name] }
+        return isSyncedPreference(key) ? [key] : []
     }
 
     /// 偏好键是否在同步目录里（决定 `agent.preferences.patch` 的 `sync` 标志）。
@@ -443,7 +567,11 @@ public struct SettingsWritePlan: Sendable, Equatable {
 
     /// 把 UI 键值编辑（daemon 配置键 / 目录内偏好键，值为 wire 字符串）路由到各通道。
     /// 任一键非法则整批拒绝（与 `normalize_daemon_config_patch` 一致）。
-    public static func make(_ edits: [String: String]) -> Result<SettingsWritePlan, SettingsValidationError> {
+    /// `legacySyncCatalog`：主机同步目录停在第 1 代（不支持 `agent.sync.scope`）——第 2 代 daemon 键不在它的目录里，
+    /// 走偏好通道会被存成本机偏好而不写 daemon，所以改走 `daemon.config.patch`。
+    public static func make(
+        _ edits: [String: String], legacySyncCatalog: Bool = false
+    ) -> Result<SettingsWritePlan, SettingsValidationError> {
         var plan = SettingsWritePlan()
         for (key, value) in edits.sorted(by: { $0.key < $1.key }) {
             switch SettingsCatalog.normalize(key, value) {
@@ -455,7 +583,8 @@ public struct SettingsWritePlan: Sendable, Equatable {
                 }
                 switch field.store {
                 case .daemon:
-                    if let syncName = SettingsCatalog.daemonSyncNames[key] {
+                    if let syncName = SettingsCatalog.daemonSyncNames[key],
+                       !(legacySyncCatalog && SettingsCatalog.generation2SyncKeys.contains(syncName)) {
                         plan.syncedPreferences[syncName] = SettingsCatalog.json(forWire: wire, field: field)
                         plan.syncedDaemonKeys[syncName] = key
                     } else {

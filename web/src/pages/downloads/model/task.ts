@@ -1,6 +1,7 @@
 // 下载页任务行投影（移植 crates/downloads/src/model/mod.rs 的 DownloadTaskView）。
 // 本地任务来自 daemon 快照 + 引擎 taskProgress 的实时速度；远程任务来自 agent.remoteTasks。
 
+import { byteUnit, type FileSizeUnits } from '../../../lib/fileSizeUnits'
 import { fileKindOf } from '../../../lib/icon-pack'
 import type { FileKind } from '../../../lib/icon-pack'
 import type { RemoteTaskDto, TaskDto, TaskRuntimeDto } from '../../../lib/rpc'
@@ -72,6 +73,14 @@ export interface DownloadTaskView {
   groupId: string
   errorMessage: string
   fileMissing: boolean
+  /** BT 按顺序下载；远程 / 非 BT 为 false。 */
+  btSequential: boolean
+  /** BT 先下载首尾分块；远程 / 非 BT 为 false。 */
+  btFirstLastPiecesFirst: boolean
+  /** BT 超级做种；远程 / 非 BT 为 false。 */
+  btSuperSeeding: boolean
+  /** 落盘文件哈希 `algo=hex`；空 = 尚未计算。远程任务恒空。 */
+  fileHash: string
   seedingStatus: number
   uploadedBytes: number
   boosted: boolean
@@ -271,6 +280,10 @@ export function buildLocalView(
     groupId: task.groupId,
     errorMessage: task.errorMessage,
     fileMissing: task.fileMissing,
+    btSequential: task.btSequential,
+    btFirstLastPiecesFirst: task.btFirstLastPiecesFirst,
+    btSuperSeeding: task.btSuperSeeding,
+    fileHash: task.fileHash,
     seedingStatus: task.seedingStatus,
     uploadedBytes: task.uploadedBytes,
     boosted,
@@ -317,6 +330,10 @@ export function buildRemoteView(task: RemoteTaskDto): DownloadTaskView {
     groupId: '',
     errorMessage: task.error ?? '',
     fileMissing: false,
+    btSequential: false,
+    btFirstLastPiecesFirst: false,
+    btSuperSeeding: false,
+    fileHash: '',
     seedingStatus: 0,
     uploadedBytes: 0,
     boosted: false,
@@ -333,14 +350,34 @@ export function buildRemoteView(task: RemoteTaskDto): DownloadTaskView {
 }
 
 /** 「复制链接」用：originUrl 优先，空则回退 url（torrent 任务的 url 是哨兵）。 */
-export function shareUrl(view: DownloadTaskView): string {
+export function shareUrl(view: Pick<DownloadTaskView, 'url' | 'originUrl'>): string {
   return view.originUrl === '' ? view.url : view.originUrl
+}
+
+/**
+ * 「复制下载地址」能给出的真实链接：本地导入的 `.torrent` 无来源时只有 `torrent-file://` 哨兵，
+ * 返回空串（与 GPUI `copyable_share_url` 一致）。
+ */
+export function copyableShareUrl(view: Pick<DownloadTaskView, 'url' | 'originUrl'>): string {
+  const url = shareUrl(view)
+  return url.startsWith('torrent-file://') ? '' : url
 }
 
 /** 来源站点：referrer host 为主，空则 url host。 */
 export function sourceSite(view: DownloadTaskView): string {
   const host = urlHost(view.referrer)
   return host === '' ? view.site : host
+}
+
+/**
+ * 可在浏览器打开的来源页：仅 `http(s)://` 且有 host 的 referrer（与 GPUI `source_page_url` 一致）。
+ * referrer 来自浏览器捕获 / API，不可信；其他协议（`javascript:`、`file:` …）只显示与复制。
+ */
+export function sourcePageUrl(view: Pick<DownloadTaskView, 'referrer'>): string | null {
+  const split = view.referrer.indexOf('://')
+  if (split < 0) return null
+  const scheme = view.referrer.slice(0, split).toLowerCase()
+  return (scheme === 'http' || scheme === 'https') && urlHost(view.referrer) !== '' ? view.referrer : null
 }
 
 /** 本地任务实时并发连接数（远程 / 未连接为 null）。 */
@@ -350,16 +387,15 @@ export function activeTransfers(view: DownloadTaskView): number | null {
   return view.runtime?.activeTransfers ?? null
 }
 
-/** 字节 → `1.5 MB`（与 GPUI `format_bytes` 一致：B/KB/MB/GB，1 位小数）。 */
-export function formatBytes(bytes: number): string {
-  const units = ['B', 'KB', 'MB', 'GB']
+/** 字节 → `1.5 MB`（1024 进制，单位由设备偏好选择）。 */
+export function formatBytes(bytes: number, units?: FileSizeUnits): string {
   let value = bytes
   let unit = 0
-  while (value >= 1024 && unit + 1 < units.length) {
+  while (value >= 1024 && unit < 3) {
     value /= 1024
     unit += 1
   }
-  return unit === 0 ? `${Math.floor(bytes)} B` : `${value.toFixed(1)} ${units[unit]}`
+  return unit === 0 ? `${Math.floor(bytes)} ${byteUnit(unit, units)}` : `${value.toFixed(1)} ${byteUnit(unit, units)}`
 }
 
 /** 完整本地时间 `YYYY-MM-DD HH:MM:SS`（Unix 秒）。 */

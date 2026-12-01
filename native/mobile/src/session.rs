@@ -603,6 +603,7 @@ mod tests {
                 save_dir: "/pictures".to_owned(),
             }],
             other_dir: String::new(),
+            ..Default::default()
         }
     }
 
@@ -832,10 +833,23 @@ mod tests {
                 "r1".to_owned(),
                 SelectionOutcomeDto::Bt {
                     indices: vec![0, 2],
+                    save_dir: None,
+                    custom_name: None,
                 },
             )
             .await
             .expect("resolve");
+        session
+            .resolve_selection(
+                "r1b".to_owned(),
+                SelectionOutcomeDto::Bt {
+                    indices: vec![1],
+                    save_dir: Some("/new".to_owned()),
+                    custom_name: Some("新名字".to_owned()),
+                },
+            )
+            .await
+            .expect("relocate");
         session
             .resolve_selection("r2".to_owned(), SelectionOutcomeDto::Cancelled)
             .await
@@ -856,11 +870,15 @@ mod tests {
         );
         assert_eq!(
             calls[1].1,
-            json!({ "requestId": "r2", "outcome": { "kind": "cancelled" } })
+            json!({ "requestId": "r1b", "outcome": { "kind": "bt", "indices": [1], "saveDir": "/new", "customName": "新名字" } })
         );
-        assert_eq!(calls[2].0, "daemon.config.patch");
         assert_eq!(
             calls[2].1,
+            json!({ "requestId": "r2", "outcome": { "kind": "cancelled" } })
+        );
+        assert_eq!(calls[3].0, "daemon.config.patch");
+        assert_eq!(
+            calls[3].1,
             json!({ "expectedRevision": 7, "values": { "max_concurrent": "3" } })
         );
     }
@@ -986,12 +1004,7 @@ mod tests {
         let (session, recorder, _link) = ready().await;
         recorder.reply(
             "daemon.rss.createSource",
-            Err(FluxError::Rpc {
-                code: ErrorCodeDto::InvalidArgument,
-                reason: None,
-                retryable: false,
-                detail: "bad url".to_owned(),
-            }),
+            Err(FluxError::rpc(ErrorCodeDto::InvalidArgument, "bad url")),
         );
         let error = session
             .call(
@@ -1019,12 +1032,7 @@ mod tests {
         let (session, recorder, _link) = ready().await;
         recorder.reply(
             "daemon.task.pause",
-            Err(FluxError::Rpc {
-                code: ErrorCodeDto::NotFound,
-                reason: None,
-                retryable: false,
-                detail: "no such task".to_owned(),
-            }),
+            Err(FluxError::rpc(ErrorCodeDto::NotFound, "no such task")),
         );
         let error = session.pause("x".to_owned()).await.expect_err("fails");
         assert!(matches!(

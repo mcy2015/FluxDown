@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use fluxdown_protocol::{CloudEndpointDto, method};
 use fluxdown_ui_components::BusyHold;
+use fluxdown_ui_components::toast;
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
@@ -14,7 +15,6 @@ use gpui::{
 };
 use gpui_component::WindowExt as _;
 use gpui_component::input::{InputEvent, InputState};
-use gpui_component::notification::Notification;
 
 use crate::controller::AccountController;
 use crate::errors::{ErrorContext, error_text};
@@ -22,6 +22,7 @@ use crate::host::{AccountHost, AccountHostEvent};
 use crate::link::now_unix_ms;
 use crate::pages;
 use crate::sync_scope::{SyncPhase, relative_time_changes_in, sync_phase};
+use crate::sync_view::SyncScopeView;
 use crate::{AccountCommand, AccountPort, PortFuture};
 
 /// 顶部居中卡片列的最大宽度。
@@ -58,6 +59,8 @@ pub struct AccountView {
     /// 「立即同步」在途。
     sync_now_busy: bool,
     sync_now_hold: BusyHold,
+    /// 同步页的范围树 / 待处理 / 变更记录视图。
+    sync_scope: Entity<SyncScopeView>,
     /// 「退出登录」在途：按钮置灰并拒绝重入。
     signing_out: bool,
     /// 上次观察到的登录态，用于在切换时清掉旧错误。
@@ -99,6 +102,7 @@ impl AccountView {
                     this.commit_endpoint_input(value, window, cx);
                 }
             });
+        let sync_scope = cx.new(|cx| SyncScopeView::new(host.clone(), cx));
         let mut this = Self {
             translator,
             host,
@@ -116,6 +120,7 @@ impl AccountView {
             linked_hold: BusyHold::default(),
             sync_now_busy: false,
             sync_now_hold: BusyHold::default(),
+            sync_scope,
             signing_out: false,
             had_session,
             _endpoint_subscription,
@@ -408,7 +413,7 @@ impl AccountView {
                 this.devices_refreshing = false;
                 if reconnect && result.is_ok() {
                     window.push_notification(
-                        Notification::success(crate::t(
+                        toast::success(crate::t(
                             this.translator.read(cx),
                             "cloudConnectionRetryStarted",
                         )),
@@ -437,13 +442,13 @@ impl AccountView {
         let translator = self.translator.read(cx);
         match result {
             Ok(()) => window.push_notification(
-                Notification::success(crate::t(translator, "accountCloudRefreshDone")),
+                toast::success(crate::t(translator, "accountCloudRefreshDone")),
                 cx,
             ),
             Err(error) => {
                 let message = error_text(translator, &error, ErrorContext::General);
                 self.last_error = Some(message.clone());
-                window.push_notification(Notification::error(message), cx);
+                window.push_notification(toast::error(message), cx);
             }
         }
         cx.notify();
@@ -527,10 +532,7 @@ impl AccountView {
                 }) {
                     Ok(endpoint) => {
                         window.push_notification(
-                            Notification::success(crate::t(
-                                translator,
-                                "accountServerAddressSaved",
-                            )),
+                            toast::success(crate::t(translator, "accountServerAddressSaved")),
                             cx,
                         );
                         this.endpoint = Some(endpoint);
@@ -543,7 +545,7 @@ impl AccountView {
                         } else {
                             error_text(translator, &error, ErrorContext::General)
                         };
-                        window.push_notification(Notification::error(message), cx);
+                        window.push_notification(toast::error(message), cx);
                         if let Some(endpoint) = &this.endpoint {
                             let current = SharedString::from(endpoint.base_url.clone());
                             this.endpoint_input
@@ -674,6 +676,7 @@ impl Render for AccountView {
                 && self.host.read(cx).controller.cloud_connected())
             .then_some(devices.as_slice()),
             self.host.read(cx).controller.max_online_devices(),
+            &self.sync_scope,
             cx,
         ));
         if let Some(endpoint) = server_address {

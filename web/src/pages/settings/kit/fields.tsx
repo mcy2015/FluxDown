@@ -1,6 +1,6 @@
 // 设置控件与「绑定到配置键」的行（GPUI `SectionContext::daemon_* / pref_*`）。
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useT } from '../../../i18n'
 import { cn } from '../../../lib/cn'
@@ -10,6 +10,8 @@ import type { SelectOption } from '../../../ui'
 import { SettingsRow } from './layout'
 import { WIDTH_DROPDOWN, WIDTH_INPUT, WIDTH_INPUT_WIDE, WIDTH_NUMBER, camel, formatNumber, optionalText } from './util'
 import {
+  daemonSyncKey,
+  prefSyncKey,
   setDaemon,
   setDaemonBool,
   setDaemonNumber,
@@ -69,22 +71,31 @@ export function NumberField({
         onChange={(event) => {
           const text = event.target.value
           setDraft(text)
+          // 输入中只提交范围内的值；删空、输到一半、越界的草稿留待失焦再钳制。
           const parsed = Number(text)
+          if (text.trim() === '' || !Number.isFinite(parsed)) return
+          const next = float ? parsed : Math.round(parsed)
+          if (next === clamp(next) && next !== value) onCommit(next)
+        }}
+        onBlur={() => {
+          const text = draft ?? ''
+          const parsed = Number(text)
+          setDraft(null)
           if (text.trim() === '' || !Number.isFinite(parsed)) return
           const next = float ? clamp(parsed) : clamp(Math.round(parsed))
           if (next !== value) onCommit(next)
         }}
-        onBlur={() => setDraft(null)}
       />
       {unit ? <span className="shrink-0 text-xs text-muted-foreground">{unit}</span> : null}
     </div>
   )
 }
 
-/** 文本输入：草稿本地维护，逐字提交；外部值变化且未聚焦时回显。 */
+/** 文本输入：草稿本地维护；支持失焦、回车或卸载时统一提交。 */
 export function TextField({
   value,
   onCommit,
+  commitOnBlur = false,
   placeholder,
   disabled,
   className,
@@ -95,6 +106,7 @@ export function TextField({
 }: {
   value: string
   onCommit: (value: string) => void
+  commitOnBlur?: boolean
   placeholder?: string
   disabled?: boolean
   className?: string
@@ -105,6 +117,20 @@ export function TextField({
 }) {
   const [draft, setDraft] = useState(value)
   const focused = useRef(false)
+  const pendingDraft = useRef<string | undefined>(undefined)
+  const commitDraft = () => {
+    const pending = pendingDraft.current
+    pendingDraft.current = undefined
+    if (disabled || pending === undefined || pending === value) return false
+    onCommit(pending)
+    return true
+  }
+  const commitOnUnmount = useEffectEvent(() => {
+    commitDraft()
+  })
+  useEffect(() => {
+    if (commitOnBlur) return () => commitOnUnmount()
+  }, [commitOnBlur])
   useEffect(() => {
     if (!focused.current) setDraft(value)
   }, [value])
@@ -117,19 +143,24 @@ export function TextField({
       disabled={disabled}
       invalid={invalid}
       trailing={trailing}
-      autoComplete="off"
+      autoComplete={type === 'password' ? 'new-password' : 'off'}
       spellCheck={false}
       className={cn(WIDTH_INPUT, className)}
       onFocus={() => {
         focused.current = true
       }}
       onChange={(event) => {
-        setDraft(event.target.value)
-        onCommit(event.target.value)
+        const next = event.target.value
+        setDraft(next)
+        if (commitOnBlur) pendingDraft.current = next
+        else onCommit(next)
+      }}
+      onKeyDown={(event) => {
+        if (commitOnBlur && event.key === 'Enter') event.currentTarget.blur()
       }}
       onBlur={() => {
         focused.current = false
-        setDraft(value)
+        if (!commitOnBlur || !commitDraft()) setDraft(value)
       }}
     />
   )
@@ -170,7 +201,7 @@ export function DaemonSwitchRow({ configKey, titleKey, descKey, disabled }: RowT
   const { title, description } = useRowText({ titleKey, descKey })
   const checked = useDaemonBool(configKey)
   return (
-    <SettingsRow title={title} description={description} compact disabled={disabled}>
+    <SettingsRow title={title} description={description} compact disabled={disabled} syncKey={daemonSyncKey(configKey)}>
       <Switch checked={checked} onCheckedChange={(next) => setDaemonBool(configKey, next)} aria-label={title} />
     </SettingsRow>
   )
@@ -191,7 +222,7 @@ export function DaemonNumberRow({
   const field = daemonConfigField(configKey)
   const float = field?.kind === 'float'
   return (
-    <SettingsRow title={title} description={description} disabled={disabled} {...(footer ? { footer: footer(value) } : {})}>
+    <SettingsRow title={title} description={description} disabled={disabled} syncKey={daemonSyncKey(configKey)} {...(footer ? { footer: footer(value) } : {})}>
       <NumberField
         value={value}
         {...(field?.min !== undefined ? { min: field.min } : {})}
@@ -218,19 +249,36 @@ export function DaemonTextRow({
   const { title, description } = useRowText({ titleKey, descKey })
   const value = useDaemonValue(configKey)
   return (
-    <SettingsRow title={title} description={description} vertical={vertical ?? false} disabled={disabled}>
+    <SettingsRow title={title} description={description} vertical={vertical ?? false} disabled={disabled} syncKey={daemonSyncKey(configKey)}>
       <TextField value={value} placeholder={placeholder} aria-label={title} className={cn(vertical && 'w-full desktop:w-full', wide && WIDTH_INPUT_WIDE)} onCommit={(next) => setDaemon(configKey, next)} />
     </SettingsRow>
   )
 }
 
-/** 枚举下拉：选项取自协议目录，文案键 `{labelPrefix}{CamelValue}`。 */
-export function DaemonEnumRow({ configKey, titleKey, descKey, labelPrefix, disabled }: RowText & { configKey: string; labelPrefix: string; disabled?: boolean }) {
+/** 枚举下拉：选项取自协议目录。文案优先 `labels`，否则 `{labelPrefix}{CamelValue}`。 */
+export function DaemonEnumRow({
+  configKey,
+  titleKey,
+  descKey,
+  labelPrefix,
+  labels,
+  disabled,
+}: RowText & {
+  configKey: string
+  /** i18n 键前缀；与 `labels` 二选一。 */
+  labelPrefix?: string
+  /** 显式选项文案（技术名等不走 i18n）。缺省项回退 `labelPrefix` 或原值。 */
+  labels?: Readonly<Record<string, string>>
+  disabled?: boolean
+}) {
   const { t, title, description } = useRowText({ titleKey, descKey })
   const value = useDaemonValue(configKey)
-  const options = (daemonConfigField(configKey)?.options ?? []).map((option) => ({ value: option, label: t(`${labelPrefix}${camel(option)}`) }))
+  const options = (daemonConfigField(configKey)?.options ?? []).map((option) => ({
+    value: option,
+    label: labels?.[option] ?? (labelPrefix !== undefined ? t(`${labelPrefix}${camel(option)}`) : option),
+  }))
   return (
-    <SettingsRow title={title} description={description} disabled={disabled}>
+    <SettingsRow title={title} description={description} disabled={disabled} syncKey={daemonSyncKey(configKey)}>
       <DropdownField value={value} options={options} aria-label={title} onValueChange={(next) => setDaemon(configKey, next)} />
     </SettingsRow>
   )
@@ -242,8 +290,8 @@ export function PrefSwitchRow({ prefKey, fallback, titleKey, descKey, disabled, 
   const { title, description } = useRowText({ titleKey, descKey })
   const checked = usePrefBoolean(prefKey, fallback)
   return (
-    <SettingsRow title={title} description={description} compact disabled={disabled}>
-      <Switch checked={checked} onCheckedChange={(next) => setPref(prefKey, next, { immediate: immediate === true })} aria-label={title} />
+    <SettingsRow title={title} description={description} compact disabled={disabled} syncKey={prefSyncKey(prefKey)}>
+      <Switch checked={checked} disabled={disabled} onCheckedChange={(next) => setPref(prefKey, next, { immediate: immediate === true })} aria-label={title} />
     </SettingsRow>
   )
 }
@@ -259,7 +307,7 @@ export function PrefDropdownRow<V extends string>({
   const { title, description } = useRowText({ titleKey, descKey })
   const value = usePrefString(prefKey, fallback)
   return (
-    <SettingsRow title={title} description={description}>
+    <SettingsRow title={title} description={description} syncKey={prefSyncKey(prefKey)}>
       <DropdownField value={value as V} options={options} aria-label={title} onValueChange={(next) => setPref(prefKey, next, { immediate: immediate === true })} />
     </SettingsRow>
   )

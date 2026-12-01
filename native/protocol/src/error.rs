@@ -15,6 +15,9 @@ pub const INTERNAL_ERROR_CODE: i32 = -32603;
 /// FluxDown 应用错误使用的 JSON-RPC code。
 pub const APPLICATION_ERROR_CODE: i32 = -32000;
 
+/// Marker for HTTP 403 responses when RSS image proxy validation is unavailable.
+pub const RSS_IMAGE_PROXY_UNVERIFIABLE_HEADER: &str = "x-fluxdown-rss-image-proxy-unverifiable";
+
 /// 稳定应用错误码。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -101,8 +104,22 @@ pub enum ErrorReason {
     TaskStateConflict,
     /// 远程任务：只有目标设备可以上报该任务状态。
     TaskDeviceMismatch,
+    /// 远程任务：FluxCloud 已没有这条记录（已被其他设备删除或过期清理）；agent 已把它从投影移除。
+    RemoteTaskGone,
     /// 保存目录在目标设备上不可用（路径风格不符 / 非绝对路径 / 无法创建）。
     SaveDirUnavailable,
+    /// 删除任务：文件正被其他程序占用，无法删除；任务记录已保留。
+    TaskFilesInUse,
+    /// 删除任务：任务文件无法删除（权限 / 磁盘 / 清理超时等）；任务记录已保留。
+    TaskFilesNotDeleted,
+    /// 文件清理尚未完成，必须从原保存位置恢复清理后才能编辑路径。
+    TaskFileClearPending,
+    /// 重新下载：浏览器接管的请求必须由浏览器重新发起。
+    BrowserRequestRequired,
+    /// Redownload was refused because the previous worker has not stopped.
+    TaskRestartTimeout,
+    /// RSS 图片：代理出口无法校验图片目标。
+    RssImageProxyUnverifiable,
     /// 局域网配对：配对码错误或已过期。
     PairingCodeInvalid,
     /// 局域网配对：配对会话不存在或已过期。
@@ -179,7 +196,57 @@ pub enum ErrorReason {
     ReferralPlanExcluded,
     /// 推介：自定义推荐码已被占用。
     ReferralCodeTaken,
+    /// AI 助手：本日提问次数已用完（套餐每日上限）。每分钟限频仍是 [`ErrorReason::RateLimited`]。
+    AssistantQuotaExceeded,
+    /// AI 助手：工具确认窗口已过期，该调用未执行。
+    AssistantConfirmExpired,
+    /// AI 助手：本会话提问次数已达套餐上限，须开始新对话。
+    AssistantSessionLimit,
+    /// 主题市场：分享的文件不是有效的 GPUI 主题（格式、`meta.id` / `meta.name` 或大小不合规）。
+    CloudThemeInvalid,
+    /// 主题市场：分享内容与该主题已通过审核的修订相同。
+    CloudThemeUnchanged,
+    /// 主题市场：本人待审的分享已达上限，须等审核后再分享。
+    CloudThemePendingLimit,
+    /// 主题市场：名称与另一个已公开主题相同（忽略大小写与多余空白）。
+    CloudThemeNameTaken,
+    /// 主题市场：配色与另一个已公开主题雷同（超过 80% 的颜色参数相同）。
+    CloudThemeTooSimilar,
+    /// 云同步补填：请求头格式不正确（须为「名称: 值」行或字符串值的 JSON 对象）。
+    SyncInvalidHeaders,
+    /// 云同步补填：缺少必填的凭据，`field` 为缺少的字段名。
+    SyncCredentialRequired,
+    /// 云同步补填：本设备的下载服务不支持该类内容（版本过旧或功能未编入），无法创建。
+    SyncFeatureMissing,
     /// 对端发送了本端不认识的原因。
+    #[serde(other)]
+    Unknown,
+}
+
+/// Safe plugin diagnostics; clients localize the kind and interpolate only these arguments.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PluginFailureDetail {
+    ManifestUnreadable,
+    ManifestUnknownField,
+    ManifestJsonInvalid,
+    ManifestIdentityInvalid,
+    ManifestNameMissing,
+    ManifestVersionInvalid,
+    ManifestMinAppVersionInvalid,
+    ManifestUnknownPermission,
+    ManifestAuthPermissionMissing,
+    ScriptCompileFailed,
+    ScriptCompileFailedAt {
+        line: u32,
+        column: u32,
+    },
+    MissingFile {
+        path: String,
+    },
+    LoadFailed,
+    NotDevPlugin,
     #[serde(other)]
     Unknown,
 }
@@ -197,6 +264,9 @@ pub struct RpcErrorData {
     pub revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<ErrorReason>,
+    /// Redacted plugin operation details for display and copying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_detail: Option<PluginFailureDetail>,
 }
 
 impl RpcErrorData {
@@ -209,6 +279,7 @@ impl RpcErrorData {
             field: None,
             revision: None,
             reason: None,
+            plugin_detail: None,
         }
     }
 

@@ -8,8 +8,10 @@
 // v1.6 裁决：画质规格策略（variants）不在本弹窗——resolverItem 恒为 `item.id`（不带 `@variantId`），
 // 规格选择留给插件默认档。
 //
-// 排序说明：目录名/文件名排序用普通字符串比较（UTF-16 code unit 序），非 locale-aware collation。
+// 排序说明：目录名/文件名按自然序（连续数字段按数值比较，`2 < 10`，与 GPUI `natural_cmp` 一致），
+// 不做大小写折叠，非 locale-aware collation。
 
+import { compareNatural } from '../model/viewPrefs'
 import type { GroupItemRequest, PreviewItemDto } from '../../../lib/rpc'
 
 // =============================================================================
@@ -180,10 +182,15 @@ function fileSizeRank(item: PreviewItemDto): number {
   return item.size === 0 ? -1 : item.size
 }
 
+/** 与 GPUI `natural_cmp` 同义：数字段按数值比较，各段等价（`a01` / `a1`）时按原串定序。 */
+function compareNaturalName(a: string, b: string): number {
+  return compareNatural(a, b) || (a < b ? -1 : a > b ? 1 : 0)
+}
+
 function sortFiles(files: PreviewItemDto[], key: ManifestSortKey): PreviewItemDto[] {
   const list = [...files]
   if (key === 'size') list.sort((a, b) => fileSizeRank(b) - fileSizeRank(a))
-  else list.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  else list.sort((a, b) => compareNaturalName(a.name, b.name) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   return list
 }
 
@@ -216,7 +223,7 @@ export function manifestRowsAt({ items, cwd, selectedItemIds, extFilter, search,
   }
 
   const rows: ManifestRow[] = []
-  const dirNames = [...node.dirs.keys()].sort()
+  const dirNames = [...node.dirs.keys()].sort(compareNaturalName)
   for (const name of dirNames) {
     let childPath = effectiveCwd === '' ? name : `${effectiveCwd}/${name}`
     let child = node.dirs.get(name)!
@@ -342,14 +349,16 @@ export interface ManifestSelectionStat {
 
 /** 全局已选统计：计数 / Σsize（size===0 视为未知，计入 unknownCount 但不计入 size）。 */
 export function manifestSelectionStat(items: PreviewItemDto[], selectedItemIds: Set<string>): ManifestSelectionStat {
+  let count = 0
   let size = 0
   let unknown = 0
   for (const it of items) {
     if (!selectedItemIds.has(it.id)) continue
+    count++
     if (it.size === 0) unknown++
     else size += it.size
   }
-  return { count: selectedItemIds.size, size, unknownCount: unknown }
+  return { count, size, unknownCount: unknown }
 }
 
 /** 清单总大小（摘要区「N 项 · 总大小」，不做未知标注）。 */
@@ -444,6 +453,16 @@ export function buildManifestGroupItems(items: PreviewItemDto[], selectedItemIds
     result.push({ resolverItem: item.id, fileName: item.name, relPath: item.path, size: item.size })
   }
   return result
+}
+
+/** Export the checked set regardless of the current search or directory. The Web picker uses plugin defaults. */
+export function manifestExportRows(items: PreviewItemDto[], selectedItemIds: Set<string>) {
+  return items.filter((item) => selectedItemIds.has(item.id)).map(({ name, path, size }) => ({
+    name: path ? `${path}/${name}` : name,
+    url: '',
+    originUrl: '',
+    sizeBytes: size > 0 ? size : null,
+  }))
 }
 
 // =============================================================================

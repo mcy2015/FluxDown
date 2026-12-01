@@ -1,7 +1,7 @@
 import { defineMessages } from "../define";
 
 /** 「参与贡献」分区文案:文档首页贡献区、页脚开源列、市场页贡献入口。键与 `lib/ecosystem.ts` 的 `ContributeId` 对应。 */
-export const contribute = defineMessages({
+export const contribute = defineMessages("contribute", {
   en: {
     eyebrow: "Contribute",
     title: "Build FluxDown <em>with us</em>",
@@ -16,7 +16,7 @@ export const contribute = defineMessages({
       },
       themes: {
         title: "Themes",
-        desc: "Share a color scheme in the theme market. Design it in the Theme Builder, then open a pull request with the JSON and screenshots.",
+        desc: "Share a color scheme in the theme market. Design it in the Theme Builder or the app, then share it from the desktop client; it goes public after review.",
       },
       sniffRules: {
         title: "Sniffing rules",
@@ -48,7 +48,7 @@ export const contribute = defineMessages({
       },
       themes: {
         title: "主题",
-        desc: "把配色方案分享到主题市场。用主题编辑器设计，再连同 JSON 与截图提交 Pull Request。",
+        desc: "把配色方案分享到主题市场。用主题编辑器或客户端设计，再在桌面客户端一键分享，审核通过后公开。",
       },
       sniffRules: {
         title: "嗅探规则",

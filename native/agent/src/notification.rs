@@ -152,6 +152,12 @@ impl Notifier {
             return prepared.clone();
         }
         let prepared = prepare(&self.data_dir, state.icon.as_ref());
+        // A failed first attempt must not disable toasts for the rest of the agent session.
+        // Report the error for this toast and prepare the identity again on the next send.
+        #[cfg(windows)]
+        if prepared.identity.is_err() {
+            return prepared;
+        }
         state.prepared = Some((tag, prepared.clone()));
         prepared
     }
@@ -184,6 +190,13 @@ impl Notifier {
         });
         if let Err(error) = self.send(title, body, actions.as_ref(), silent) {
             tracing::warn!(%error, "could not show completion notification");
+        }
+    }
+
+    /// 阻塞发送一条下载失败通知；`silent` 为真时抑制系统提示音（失败提示音由 agent 自己播放）。
+    pub(crate) fn show_failure(&self, title: &str, body: &str, silent: bool) {
+        if let Err(error) = self.send(title, body, None, silent) {
+            tracing::warn!(%error, "could not show failure notification");
         }
     }
 
@@ -439,16 +452,44 @@ pub fn rss_auto_download_text(
     ))
 }
 
+/// BT 重复添加通知文案：已有任务已完成时标题「此种子已下载完成」，否则「此种子已在
+/// 下载列表中」；正文指出已有任务名并说明未重复添加（名称为空时用无名版本）。
+/// `text(key, name)` 按 en / zh 基线键取文案并替换 `{name}`。
+pub fn duplicate_torrent_text(
+    existing_name: &str,
+    existing_completed: bool,
+    text: impl Fn(&str, Option<&str>) -> String,
+) -> (String, String) {
+    let title = if existing_completed {
+        text("duplicateTorrentDoneTitle", None)
+    } else {
+        text("duplicateTorrentExistsTitle", None)
+    };
+    let name = existing_name.trim();
+    let body = if name.is_empty() {
+        text("duplicateTorrentNoticeBodyUnnamed", None)
+    } else {
+        text("duplicateTorrentNoticeBody", Some(name))
+    };
+    (title, body)
+}
+
 /// 英文基线文案（headless 构建没有文案目录 / 目录加载失败时）；与 `assets/i18n/en.json` 同文。
 #[must_use]
 pub fn english_text(key: &str, count: Option<usize>) -> String {
     let template = match key {
         "downloadCompleted" => "Download Complete",
+        "subtitleError" => "Download Failed",
+        "batchDownloadFailed" => "{count} Downloads Failed",
         "openFile" => "Open File",
         "openFolder" => "Open Folder",
         "rssAutoDownloadedToast" => "RSS added {count} download(s)",
         "batchDownloadCompleted" => "{count} Downloads Complete",
         "andMoreFiles" => "and {count} more",
+        "duplicateTorrentDoneTitle" => "Torrent Already Downloaded",
+        "duplicateTorrentExistsTitle" => "Torrent Already Added",
+        "duplicateTorrentNoticeBody" => "Already in \"{name}\" — not added again",
+        "duplicateTorrentNoticeBodyUnnamed" => "Already in another task — not added again",
         "torrentFileAssociation" => "Associate .torrent Files",
         "magnetLinkAssociation" => "Take Over Magnet Links",
         "ed2kLinkAssociation" => "Associate ed2k Links",
@@ -457,6 +498,7 @@ pub fn english_text(key: &str, count: Option<usize>) -> String {
         }
         "doctorTestNotificationTitle" => "FluxDown test notification",
         "doctorTestNotificationBody" => "If you can see this, download notifications work.",
+        "syncAutoInstallNotice" => "Installed {count} plugin(s) synced from {device}",
         other => other,
     };
     count.map_or_else(
@@ -465,29 +507,21 @@ pub fn english_text(key: &str, count: Option<usize>) -> String {
     )
 }
 
-/// 按界面语言取通知文案：desktop 构建首次使用时加载 en / zh 基线目录；headless 构建或
-/// 目录加载失败时回退 [`english_text`]。
-#[derive(Default)]
-pub struct NoticeText {
-    #[cfg(feature = "desktop")]
-    catalog: std::sync::OnceLock<Option<std::sync::Arc<fluxdown_ui_i18n::I18nCatalog>>>,
-}
+/// 按界面语言取通知文案：desktop 构建使用进程共享的翻译目录（只解析用到的语言）；headless
+/// 构建或目录加载失败时回退 [`english_text`]。
+pub struct NoticeText;
 
 impl NoticeText {
     /// `locale`：界面语言偏好（`None` = 跟随系统）。
     #[cfg(feature = "desktop")]
     #[must_use]
     pub fn text(&self, key: &str, locale: Option<&str>) -> String {
-        let catalog = self.catalog.get_or_init(|| {
-            fluxdown_ui_i18n::I18nCatalog::load_embedded()
-                .map(std::sync::Arc::new)
-                .map_err(|error| {
-                    tracing::warn!(error = %error, "notification translations unavailable");
-                })
-                .ok()
-        });
-        let Some(catalog) = catalog else {
-            return english_text(key, None);
+        let catalog = match fluxdown_ui_i18n::I18nCatalog::load_embedded() {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                tracing::warn!(error = %error, "notification translations unavailable");
+                return english_text(key, None);
+            }
         };
         let locale = locale.map_or_else(fluxdown_ui_i18n::system_locale, str::to_owned);
         catalog.translator(&locale).text(key).to_owned()
@@ -504,9 +538,35 @@ impl NoticeText {
 #[cfg(test)]
 mod tests {
     use super::{
-        completion_text, english_text as english, icon_file_name, is_stale_icon_file,
-        rss_auto_download_text,
+        completion_text, duplicate_torrent_text, english_text as english, icon_file_name,
+        is_stale_icon_file, rss_auto_download_text,
     };
+
+    fn english_named(key: &str, name: Option<&str>) -> String {
+        let text = english(key, None);
+        match name {
+            Some(name) => text.replace("{name}", name),
+            None => text,
+        }
+    }
+
+    #[test]
+    fn duplicate_torrent_text_names_existing_task_and_state() {
+        assert_eq!(
+            duplicate_torrent_text("Movie", true, english_named),
+            (
+                "Torrent Already Downloaded".to_owned(),
+                "Already in \"Movie\" — not added again".to_owned()
+            )
+        );
+        assert_eq!(
+            duplicate_torrent_text("  ", false, english_named),
+            (
+                "Torrent Already Added".to_owned(),
+                "Already in another task — not added again".to_owned()
+            )
+        );
+    }
 
     #[test]
     fn notification_app_icon_files_are_tagged_and_only_stale_ones_are_removed() {
@@ -526,6 +586,24 @@ mod tests {
         // 数据目录里的其它文件（令牌、状态）永远不动。
         assert!(!is_stale_icon_file("agent-state.json", &keep));
         assert!(!is_stale_icon_file("notification_actions.json", &keep));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_windows_identity_preparation_is_not_cached() -> std::io::Result<()> {
+        // A regular file cannot hold the notification icon, so preparation fails
+        // before it reaches the registry. This needs no test files or system changes.
+        let notifier = super::Notifier::new(std::env::current_exe()?);
+        assert!(notifier.prepared().identity.is_err());
+        assert!(
+            notifier
+                .icon_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .prepared
+                .is_none()
+        );
+        Ok(())
     }
 
     #[test]

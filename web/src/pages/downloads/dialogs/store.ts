@@ -32,7 +32,13 @@ export interface DialogsState {
   groupDetail: string | null
   rename: string | null
   changeUrl: string | null
+  taskEdit: string | null
   changeSegments: string | null
+  /** 「移动到…」的 BT 任务 id。 */
+  moveStorage: string | null
+  /** 「任务限速…」的 BT 任务 id。 */
+  taskLimits: string | null
+  addWebSeed: { taskId: string; session: number } | null
   seedLocal: boolean
 }
 
@@ -41,8 +47,12 @@ let state: DialogsState = {
   queueManager: null,
   groupDetail: null,
   rename: null,
+  taskEdit: null,
   changeUrl: null,
   changeSegments: null,
+  moveStorage: null,
+  taskLimits: null,
+  addWebSeed: null,
   seedLocal: false,
 }
 let counter = 0
@@ -60,8 +70,12 @@ const subscribe = (listener: () => void): (() => void) => {
   }
 }
 
+export function getDialogsState(): DialogsState {
+  return state
+}
+
 export function useDialogsState(): DialogsState {
-  return useSyncExternalStore(subscribe, () => state)
+  return useSyncExternalStore(subscribe, getDialogsState)
 }
 
 export function openNewDownload(options: NewDownloadOptions = {}): void {
@@ -128,6 +142,9 @@ export function openChangeUrl(taskId: string): void {
 export function closeChangeUrl(): void {
   publish({ changeUrl: null })
 }
+export function openTaskEdit(taskId: string): void { publish({ taskEdit: taskId }) }
+export function closeTaskEdit(): void { publish({ taskEdit: null }) }
+
 
 export function openChangeSegments(taskId: string): void {
   publish({ changeSegments: taskId })
@@ -135,6 +152,33 @@ export function openChangeSegments(taskId: string): void {
 
 export function closeChangeSegments(): void {
   publish({ changeSegments: null })
+}
+
+export function openMoveStorage(taskId: string): void {
+  publish({ moveStorage: taskId })
+}
+
+export function closeMoveStorage(): void {
+  publish({ moveStorage: null })
+}
+
+export function openTaskLimits(taskId: string): void {
+  publish({ taskLimits: taskId })
+}
+
+export function closeTaskLimits(): void {
+  publish({ taskLimits: null })
+}
+
+export function openAddWebSeed(taskId: string): void {
+  counter += 1
+  publish({ addWebSeed: { taskId, session: counter } })
+}
+
+export function closeAddWebSeed(session: number): void {
+  // 请求可以在面板关闭后完成，不能关闭后来打开的面板（即使是同一任务）。
+  if (state.addWebSeed?.session !== session) return
+  publish({ addWebSeed: null })
 }
 
 export function openSeedLocal(): void {

@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import com.fluxdown.app.R
 import com.fluxdown.app.i18n.str
 import com.fluxdown.core.host.HostException
+import com.fluxdown.core.protocol.RemoteTaskRules
 import com.fluxdown.core.protocol.SyncStatusDto
 import com.fluxdown.core.protocol.AccountErrorContext
 import com.fluxdown.core.protocol.AccountRules
@@ -56,8 +57,12 @@ internal object AccountText {
         "errReasonLinkUnavailable" to R.string.errReasonLinkUnavailable,
         "errReasonTargetDeviceOffline" to R.string.errReasonTargetDeviceOffline,
         "errReasonTaskStateConflict" to R.string.errReasonTaskStateConflict,
+        "errReasonRemoteTaskGone" to R.string.errReasonRemoteTaskGone,
         "errReasonTaskDeviceMismatch" to R.string.errReasonTaskDeviceMismatch,
         "errReasonSaveDirUnavailable" to R.string.errReasonSaveDirUnavailable,
+        "errReasonSyncInvalidHeaders" to R.string.errReasonSyncInvalidHeaders,
+        "errReasonSyncCredentialRequired" to R.string.errReasonSyncCredentialRequired,
+        "errReasonSyncFeatureMissing" to R.string.errReasonSyncFeatureMissing,
         "accountErrorValidation" to R.string.accountErrorValidation,
         "localPairingAddressInvalid" to R.string.localPairingAddressInvalid,
         "localServiceDisconnected" to R.string.localServiceDisconnected,
@@ -75,6 +80,49 @@ internal object AccountText {
         "cloudConnectionConnecting" to R.string.cloudConnectionConnecting,
         "cloudConnectionReconnecting" to R.string.cloudConnectionReconnecting,
         "cloudConnectionDisconnected" to R.string.cloudConnectionDisconnected,
+        // 同步范围 v2：分组标题 / 项状态 / 待处理 / 动作 / 补填字段（键由 [com.fluxdown.core.protocol.SyncScopeRules] 等产出）
+        "syncScopeAppearance" to R.string.syncScopeAppearance,
+        "syncScopeGeneral" to R.string.syncScopeGeneral,
+        "syncScopeUi" to R.string.syncScopeUi,
+        "syncScopeDownload" to R.string.syncScopeDownload,
+        "syncScopeNotify" to R.string.syncScopeNotify,
+        "syncScopeProxy" to R.string.syncScopeProxy,
+        "syncScopeBt" to R.string.syncScopeBt,
+        "syncScopeBtGuard" to R.string.syncScopeBtGuard,
+        "syncScopeEd2k" to R.string.syncScopeEd2k,
+        "syncScopeCategories" to R.string.syncScopeCategories,
+        "syncScopeRss" to R.string.syncScopeRss,
+        "syncScopeWebhooks" to R.string.syncScopeWebhooks,
+        "syncScopePlugins" to R.string.syncScopePlugins,
+        "syncScopeOther" to R.string.syncScopeOther,
+        "syncScopeMixed" to R.string.syncScopeMixed,
+        "syncStateDirty" to R.string.syncStateDirty,
+        "syncStateLocal" to R.string.syncStateLocal,
+        "syncStateUnsupported" to R.string.syncStateUnsupported,
+        "syncStateUnsyncable" to R.string.syncStateUnsyncable,
+        "syncStateTooLarge" to R.string.syncStateTooLarge,
+        "syncReasonLocalPackage" to R.string.syncReasonLocalPackage,
+        "syncReasonDevMode" to R.string.syncReasonDevMode,
+        "syncReasonNeedsAppUpdate" to R.string.syncReasonNeedsAppUpdate,
+        "syncPendingTitle" to R.string.syncPendingTitle,
+        "syncPendingCredentials" to R.string.syncPendingCredentials,
+        "syncPendingConsent" to R.string.syncPendingConsent,
+        "syncPendingNeedsPlugin" to R.string.syncPendingNeedsPlugin,
+        "syncPendingIncoming" to R.string.syncPendingIncoming,
+        "syncPendingBulkDelete" to R.string.syncPendingBulkDelete,
+        "syncPendingFill" to R.string.syncPendingFill,
+        "syncPendingAccept" to R.string.syncPendingAccept,
+        "syncPendingDismiss" to R.string.syncPendingDismiss,
+        "syncPendingUrlNoCredentials" to R.string.syncPendingUrlNoCredentials,
+        "syncBulkDeleteFollow" to R.string.syncBulkDeleteFollow,
+        "syncBulkDeleteKeep" to R.string.syncBulkDeleteKeep,
+        "syncBulkDeleteRestore" to R.string.syncBulkDeleteRestore,
+        "webhookFieldUrl" to R.string.webhookFieldUrl,
+        "rssUrlLabel" to R.string.rssUrlLabel,
+        "rssCookiesLabel" to R.string.rssCookiesLabel,
+        "rssProxyLabel" to R.string.rssProxyLabel,
+        "webhookFieldHeaders" to R.string.webhookFieldHeaders,
+        "webhookFieldSign" to R.string.webhookFieldSign,
     )
 
     /** 键 → 资源；未登记的键回退通用「操作失败」，不显示键名。 */
@@ -84,6 +132,9 @@ internal object AccountText {
     /** 账户场景错误文案：先按 `reason`（`ErrorReason` wire 名）、再按 `code` + [scene] 回退。 */
     fun error(context: Context, e: HostException, scene: AccountErrorContext = AccountErrorContext.General): String =
         context.getString(res(AccountRules.errorKey(e, scene)))
+
+    /** 远程任务命令失败文案：`remoteTaskGone` 与旧主机的裸 `notFound` 同为「云端已无此任务」，其余按 reason / code。 */
+    fun remoteError(context: Context, e: HostException): String = context.getString(res(RemoteTaskRules.errorKey(e)))
 
     /** 云同步失败 / 暂停原因（按 reason 本地化，未映射回退通用文案，不显示服务端诊断原文）。 */
     fun syncReason(context: Context, sync: SyncStatusDto): String = context.getString(res(SyncRules.reasonKey(sync)))

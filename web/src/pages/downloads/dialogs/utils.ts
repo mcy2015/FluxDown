@@ -4,19 +4,18 @@ import { useEffect, useState } from 'react'
 import { LATER_QUEUE_ID, MAIN_QUEUE_ID, RpcError, errorMessage } from '../../../lib/rpc'
 import type { QueueDto } from '../../../lib/rpc'
 import type { TFunction } from '../../../i18n'
-
-const UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'] as const
+import { byteUnit, type FileSizeUnits } from '../../../lib/fileSizeUnits'
 
 /** 字节数 → `1.5 MB`；0 或负值显示 `0 B`。 */
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+export function formatBytes(bytes: number, units?: FileSizeUnits): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return `0 ${byteUnit(0, units)}`
   let value = bytes
   let unit = 0
-  while (value >= 1024 && unit < UNITS.length - 1) {
+  while (value >= 1024 && unit < 5) {
     value /= 1024
     unit += 1
   }
-  return `${unit === 0 ? value : value.toFixed(value >= 100 ? 0 : 1)} ${UNITS[unit]}`
+  return `${unit === 0 ? value : value.toFixed(value >= 100 ? 0 : 1)} ${byteUnit(unit, units)}`
 }
 
 /** 队列显示名：内置队列本地化，自定义队列用用户命名。 */
@@ -42,10 +41,11 @@ export function mapEngineError(error: unknown, table: Readonly<Record<string, st
   return null
 }
 
-/** 每 `intervalMs` 刷新一次的当前时间戳（ms）。 */
-export function useNow(intervalMs = 1000): number {
+/** 每 `intervalMs` 刷新一次的当前时间戳（ms）；`null` = 不需要走字（不启动定时器）。 */
+export function useNow(intervalMs: number | null = 1000): number {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
+    if (intervalMs === null) return
     const timer = setInterval(() => setNow(Date.now()), intervalMs)
     return () => clearInterval(timer)
   }, [intervalMs])

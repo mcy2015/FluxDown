@@ -6,14 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use fluxdown_protocol::browser_extension::{
+    BrowserExtensionInstallResult, BrowserExtensionStatusDto, BrowserKind,
+};
 use fluxdown_protocol::{
     AgentEvent, AgentPreferencesDto, AgentSnapshot, ApplicationErrorCode,
-    BtGuardFilterSourcesRefreshDto, BtGuardStateDto, ComponentStatusDto, ConnPolicySummaryDto,
-    DaemonConfigPatch, DaemonConfigSnapshot, DaemonEvent, DiagnosticsReportDto, ErrorReason,
-    GatewayPatchParams, GatewayStatusDto, PlatformIntegrationDto, PluginDto, QueueDto,
-    RpcErrorData, ServiceEvent, SettingOwner, ShellStatusDto, SiteAuthEntryDto, SyncStatusDto,
-    SystemProxyDto, UpdateStatusDto, WebhookDeliveryDto, method, setting_spec, setting_value_kind,
-    value_to_daemon_config,
+    BtGuardFilterSourcesRefreshDto, BtGuardStateDto, BtPortStatusDto, ComponentStatusDto,
+    ConnPolicySummaryDto, DaemonConfigPatch, DaemonConfigSnapshot, DaemonEvent,
+    DiagnosticsReportDto, ErrorReason, GatewayPatchParams, GatewayStatusDto,
+    PlatformIntegrationDto, PluginDto, QueueDto, RpcErrorData, ServiceEvent, SettingOwner,
+    ShellStatusDto, SiteAuthEntryDto, SyncStatusDto, SystemProxyDto, UpdateStatusDto,
+    WebhookDeliveryDto, method, setting_spec, setting_value_kind, value_to_daemon_config,
 };
 use fluxdown_ui_components::BusyHold;
 use gpui::{Context, SharedString};
@@ -22,19 +25,31 @@ use serde_json::{Value, json};
 use crate::port::{PortFuture, SettingsPort};
 
 mod mutation;
+mod sync;
 
 mod cloud_notify;
 
 pub(crate) use cloud_notify::CloudDeliveryLog;
+pub(crate) use sync::catalog_key;
 
 /// 本地编辑到写回 RPC 的合并窗口。
 const FLUSH_DEBOUNCE: Duration = Duration::from_millis(250);
 /// `load_attempts` 里防吸血总览的加载闸门（渲染期按需加载，`BtGuardChanged` 后重新放行）。
 pub(crate) const BT_GUARD_STATE_LOAD: &str = "btGuardState";
+/// 端口映射状态轮询的在途标记（`busy` 集合里的动作名）。
+const BT_PORT_STATUS_ACTION: &str = "btPortStatus";
 /// daemon 修订冲突时的自动重试上限。
 const MAX_CONFLICT_RETRIES: u8 = 3;
 /// Doctor 上一次修复结果（`{key, ok}`，`key` 为 i18n 键）在 `transient` 里的键。
 pub(crate) const DOCTOR_REPAIR_OUTCOME: &str = "doctor_repair_outcome";
+/// 代理页「手动配置」分组是否已展开（`transient` 键，`true` = 展开）；离开代理页即清除。
+pub(crate) const PROXY_MANUAL_EXPANDED: &str = "proxy_manual_expanded";
+/// 只属于某个分类页的视图状态：切换分类时全部清除，下次进入恢复默认。
+const PAGE_VIEW_STATE: &[&str] = &[PROXY_MANUAL_EXPANDED];
+/// 关于页浏览器扩展状态的加载闸门 / 在途动作名。
+pub(crate) const BROWSER_EXTENSION_LOAD: &str = "browserExtensions";
+/// 浏览器扩展一键安装的在途动作名（按钮标签 = 浏览器线上取值）。
+pub(crate) const BROWSER_EXTENSION_INSTALL: &str = "browserExtensionInstall";
 
 /// 设置写回失败的 UI 可展示分类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,9 +97,13 @@ pub(crate) fn rpc_error_text(
     translator: &fluxdown_ui_i18n::Translator,
     error: &RpcErrorData,
 ) -> String {
-    translator
-        .text(SettingsErrorKind::from_rpc(error).i18n_key())
-        .to_owned()
+    let key = match error.reason {
+        Some(ErrorReason::SyncInvalidHeaders) => "errReasonSyncInvalidHeaders",
+        Some(ErrorReason::SyncCredentialRequired) => "errReasonSyncCredentialRequired",
+        Some(ErrorReason::SyncFeatureMissing) => "errReasonSyncFeatureMissing",
+        _ => SettingsErrorKind::from_rpc(error).i18n_key(),
+    };
+    translator.text(key).to_owned()
 }
 
 /// 一次设置写回的可展示错误。
@@ -101,6 +120,8 @@ pub struct SettingsStore {
     gateway: GatewayStatusDto,
     shell: ShellStatusDto,
     preferences: AgentPreferencesDto,
+    /// 云同步范围树里的集合成员与待处理项（Webhook 页的同步来源与待补填草稿）。
+    sync_members: sync::SyncMembers,
     sync: SyncStatusDto,
     queues: Vec<QueueDto>,
     plugins: Vec<PluginDto>,
@@ -138,10 +159,14 @@ pub struct SettingsStore {
 
     // ── 按需加载的动作结果 ──
     integration: Option<PlatformIntegrationDto>,
+    /// 本机浏览器与 FluxDown 扩展安装状态（关于页按需加载，安装后重新加载）。
+    browser_extensions: Option<BrowserExtensionStatusDto>,
     diagnostics: Option<DiagnosticsReportDto>,
     site_auth: Vec<SiteAuthEntryDto>,
     conn_policy: Option<ConnPolicySummaryDto>,
     system_proxy: Option<SystemProxyDto>,
+    /// BT 端口映射实况（`daemon.bt.portStatus`）；BT「连接」页签可见时由视图轮询，失败保留旧值。
+    bt_port_status: Option<BtPortStatusDto>,
     update: UpdateStatusDto,
     /// BT 防吸血总览（`daemon.bt.guard.state`）；按需加载，`BtGuardChanged` 后重新放行加载。
     bt_guard: Option<BtGuardStateDto>,
@@ -175,6 +200,7 @@ impl SettingsStore {
             shell: ShellStatusDto::default(),
             preferences: AgentPreferencesDto::default(),
             sync: SyncStatusDto::default(),
+            sync_members: sync::SyncMembers::default(),
             queues: Vec::new(),
             plugins: Vec::new(),
             components: Vec::new(),
@@ -198,10 +224,12 @@ impl SettingsStore {
             conflict_retries: 0,
             mutations: mutation::DaemonMutations::default(),
             integration: None,
+            browser_extensions: None,
             diagnostics: None,
             site_auth: Vec::new(),
             conn_policy: None,
             system_proxy: None,
+            bt_port_status: None,
             update: UpdateStatusDto::default(),
             bt_guard: None,
             bt_guard_revision: 0,
@@ -238,6 +266,21 @@ impl SettingsStore {
         self.daemon_connected = snapshot.daemon_connected;
         self.overlay_local_edits();
         self.last_error = None;
+        cx.notify();
+    }
+
+    /// Ingest the authoritative result of a direct revision-checked config patch.
+    pub(crate) fn absorb_daemon_snapshot(
+        &mut self,
+        snapshot: DaemonConfigSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if snapshot.revision < self.daemon.revision {
+            return;
+        }
+        self.daemon = snapshot;
+        self.refresh_daemon_baselines();
+        self.overlay_local_edits();
         cx.notify();
     }
 
@@ -324,6 +367,8 @@ impl SettingsStore {
                 self.daemon_connected = *connected;
                 if *connected {
                     self.load_attempts.clear();
+                } else {
+                    self.bt_port_status = None;
                 }
             }
             _ => return,
@@ -333,6 +378,7 @@ impl SettingsStore {
 
     pub fn mark_stale(&mut self, cx: &mut Context<Self>) {
         self.stale = true;
+        self.bt_port_status = None;
         self.pending_daemon.clear();
         self.inflight_daemon.clear();
         self.pending_prefs.clear();
@@ -518,6 +564,10 @@ impl SettingsStore {
         self.integration.as_ref()
     }
     #[must_use]
+    pub fn browser_extensions(&self) -> Option<&BrowserExtensionStatusDto> {
+        self.browser_extensions.as_ref()
+    }
+    #[must_use]
     pub fn diagnostics(&self) -> Option<&DiagnosticsReportDto> {
         self.diagnostics.as_ref()
     }
@@ -532,6 +582,10 @@ impl SettingsStore {
     #[must_use]
     pub fn system_proxy(&self) -> Option<&SystemProxyDto> {
         self.system_proxy.as_ref()
+    }
+    #[must_use]
+    pub fn bt_port_status(&self) -> Option<&BtPortStatusDto> {
+        self.bt_port_status.as_ref()
     }
     #[must_use]
     pub fn update_status(&self) -> &UpdateStatusDto {
@@ -621,6 +675,10 @@ impl SettingsStore {
     }
 
     // ───────────────────────── daemon 配置 ─────────────────────────
+
+    pub(crate) fn daemon_value(&self, key: &str) -> Option<&str> {
+        self.daemon.values.get(key).map(String::as_str)
+    }
 
     /// daemon 原始字符串值；缺省取协议目录默认值。
     #[must_use]
@@ -734,6 +792,11 @@ impl SettingsStore {
     pub fn pref_f64(&self, key: &str, default: f64) -> f64 {
         self.pref(key).and_then(Value::as_f64).unwrap_or(default)
     }
+    /// Whether a preference mutation is still queued or awaiting its agent acknowledgement.
+    #[must_use]
+    pub fn preference_pending(&self, key: &str) -> bool {
+        self.pending_prefs.contains_key(key) || self.inflight_prefs.contains_key(key)
+    }
 
     /// 写入偏好。云同步目录内的键自动进入同步；其余键为设备本地。
     /// `Value::Null` 是墓碑：agent 移除该偏好（同步键把删除同步给云端），不做值校验。
@@ -744,6 +807,15 @@ impl SettingsStore {
         }
         let synced = preference_is_synced(key);
         if let Some(spec) = setting_spec(key) {
+            if spec.owner == SettingOwner::Collection {
+                // 集合键由 agent 按成员同步（`agent.sync.*`），不得经偏好或 daemon 配置写入。
+                self.set_error(
+                    SettingsErrorKind::InvalidArgument,
+                    "collection keys are written by the agent",
+                    cx,
+                );
+                return;
+            }
             if !value.is_null()
                 && let Err(error) = fluxdown_protocol::validate_value(spec.key, &value)
             {
@@ -872,10 +944,18 @@ impl SettingsStore {
             }
             _ => None,
         };
-        let future = directory
-            .filter(|path| !path.trim().is_empty())
-            .and_then(|path| self.port.foreground_open_directory(path))
-            .unwrap_or_else(|| self.port.call(method, params));
+        let foreground = if method == method::AGENT_PLATFORM_INSTALL_BROWSER_EXTENSION {
+            params
+                .get("browser")
+                .and_then(Value::as_str)
+                .and_then(BrowserKind::parse)
+                .and_then(|browser| self.port.foreground_install_browser_extension(browser))
+        } else {
+            directory
+                .filter(|path| !path.trim().is_empty())
+                .and_then(|path| self.port.foreground_open_directory(path))
+        };
+        let future = foreground.unwrap_or_else(|| self.port.call(method, params));
         cx.spawn(async move |this, cx| {
             let result = future.await;
 
@@ -936,22 +1016,34 @@ impl SettingsStore {
             Self::absorb_integration,
         );
     }
-    pub fn set_file_association(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    /// `opt_out`：该关联的 opt-out 偏好键；用户在系统确认框里拒绝移交时撤销它。
+    pub fn set_file_association(
+        &mut self,
+        enabled: bool,
+        opt_out: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
         self.call_with(
             "integration",
             method::AGENT_PLATFORM_SET_FILE_ASSOCIATION,
             json!({ "enabled": enabled }),
             cx,
-            Self::absorb_integration,
+            Self::absorb_association(opt_out),
         );
     }
-    pub fn set_url_protocol(&mut self, scheme: &str, enabled: bool, cx: &mut Context<Self>) {
+    pub fn set_url_protocol(
+        &mut self,
+        scheme: &str,
+        enabled: bool,
+        opt_out: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
         self.call_with(
             "integration",
             method::AGENT_PLATFORM_SET_URL_PROTOCOL,
             json!({ "scheme": scheme, "enabled": enabled }),
             cx,
-            Self::absorb_integration,
+            Self::absorb_association(opt_out),
         );
     }
     fn absorb_integration(&mut self, result: Result<Value, RpcErrorData>, _cx: &mut Context<Self>) {
@@ -960,6 +1052,65 @@ impl SettingsStore {
         {
             self.integration = Some(dto);
         }
+    }
+    /// 关联开关的回调。`Cancelled` = 用户在 macOS 确认框里拒绝了变更：关闭时选「继续使用
+    /// FluxDown」→ 系统默认仍是 FluxDown，撤销刚写的 opt-out（否则开关显示关闭、捕获入口
+    /// 还会拦截系统交来的文件 / 链接）；开启时拒绝 → opt-out 本就为 false。不报错，重新探测。
+    fn absorb_association(
+        opt_out: Option<&'static str>,
+    ) -> impl FnOnce(&mut Self, Result<Value, RpcErrorData>, &mut Context<Self>) + 'static {
+        move |this, result, cx| match result {
+            Err(error) if error.code == ApplicationErrorCode::Cancelled => {
+                if let Some(key) = opt_out {
+                    this.set_pref_bool(key, false, cx);
+                }
+                this.load_integration(cx);
+            }
+            result => this.absorb_integration(result, cx),
+        }
+    }
+
+    /// 关于页「浏览器扩展」：拉取本机浏览器与扩展安装状态。
+    pub fn load_browser_extensions(&mut self, cx: &mut Context<Self>) {
+        self.call_with(
+            BROWSER_EXTENSION_LOAD,
+            method::AGENT_PLATFORM_BROWSER_EXTENSION_STATUS,
+            json!({}),
+            cx,
+            |this, result, _| {
+                if let Ok(value) = result
+                    && let Ok(dto) = serde_json::from_value::<BrowserExtensionStatusDto>(value)
+                {
+                    this.browser_extensions = Some(dto);
+                }
+            },
+        );
+    }
+
+    /// 为 `browser` 安装 FluxDown 扩展：登记商店外部扩展（平台支持时）并在该浏览器打开安装页。
+    pub fn install_browser_extension(&mut self, browser: BrowserKind, cx: &mut Context<Self>) {
+        self.call_with(
+            BROWSER_EXTENSION_INSTALL,
+            method::AGENT_PLATFORM_INSTALL_BROWSER_EXTENSION,
+            json!({ "browser": browser }),
+            cx,
+            |this, result, cx| {
+                let Ok(value) = result else {
+                    return;
+                };
+                let registered = serde_json::from_value::<BrowserExtensionInstallResult>(value)
+                    .is_ok_and(|result| result.external_registered);
+                // 登记状态已变：放行重新加载（`call_with` 会清掉提示，故先发起再写提示）。
+                this.load_attempts.remove(BROWSER_EXTENSION_LOAD);
+                this.load_browser_extensions(cx);
+                this.last_notice = Some(if registered {
+                    "browserExtensionInstallRegistered"
+                } else {
+                    "browserExtensionInstallStoreOpened"
+                });
+            },
+        );
+        self.tag_busy(BROWSER_EXTENSION_INSTALL, browser.as_str());
     }
 
     pub fn run_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -1009,6 +1160,16 @@ impl SettingsStore {
     /// 清除上一次修复的就地提示（重新运行诊断时）。
     pub fn clear_repair_outcome(&mut self, cx: &mut Context<Self>) {
         if self.transient.remove(DOCTOR_REPAIR_OUTCOME).is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 切换分类时清除页面级视图状态（见 [`PAGE_VIEW_STATE`]）。
+    pub fn clear_page_view_state(&mut self, cx: &mut Context<Self>) {
+        let before = self.transient.len();
+        self.transient
+            .retain(|key, _| !PAGE_VIEW_STATE.contains(key));
+        if self.transient.len() != before {
             cx.notify();
         }
     }
@@ -1072,6 +1233,17 @@ impl SettingsStore {
             json!({}),
             cx,
             Self::absorb_bt_guard_state,
+        );
+    }
+    /// 「重新加载」：重读总览，并请求检查云名单更新（拉到新名单后经 `BtGuardChanged` 再次重读）。
+    pub fn reload_bt_guard(&mut self, cx: &mut Context<Self>) {
+        self.load_bt_guard_state(cx);
+        self.call_with(
+            "btGuardCloudRefresh",
+            method::DAEMON_BT_GUARD_CLOUD_REFRESH,
+            json!({}),
+            cx,
+            |_, _, _| {},
         );
     }
     fn absorb_bt_guard_state(
@@ -1152,6 +1324,48 @@ impl SettingsStore {
             && let Ok(dto) = serde_json::from_value::<SystemProxyDto>(value)
         {
             self.system_proxy = Some(dto);
+        }
+    }
+
+    /// 监听与映射状态轮询：不走 `call_with`，避免后台刷新改写页面横幅。
+    /// 上一轮仍在途则跳过；瞬态错误保留最后一次成功的快照。
+    pub fn load_bt_port_status(&mut self, cx: &mut Context<Self>) {
+        if !self.daemon_connected() || self.in_flight(BT_PORT_STATUS_ACTION) {
+            return;
+        }
+        self.busy.insert(BT_PORT_STATUS_ACTION);
+        let future = self.port.call(method::DAEMON_BT_PORT_STATUS, json!({}));
+        cx.spawn(async move |this, cx| {
+            let result = future.await;
+            let Ok(()) = this.update(cx, |this, cx| {
+                this.busy.remove(BT_PORT_STATUS_ACTION);
+                this.absorb_bt_port_status(result, cx);
+            }) else {
+                // 设置视图或窗口已释放，结束回调，不再更新状态。
+                return;
+            };
+        })
+        .detach();
+    }
+    fn absorb_bt_port_status(
+        &mut self,
+        result: Result<Value, RpcErrorData>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.daemon_connected() {
+            return;
+        }
+        let status = match result {
+            Ok(value) => match serde_json::from_value::<BtPortStatusDto>(value) {
+                Ok(status) => Some(status),
+                Err(_) => return,
+            },
+            Err(error) if error.code == ApplicationErrorCode::Unsupported => None,
+            Err(_) => return,
+        };
+        if self.bt_port_status != status {
+            self.bt_port_status = status;
+            cx.notify();
         }
     }
 
@@ -1368,7 +1582,11 @@ impl SettingsStore {
 /// 偏好写入是否进入云同步：只有同步目录内（且未被排除）的键才上云；
 /// 窗口边界、侧栏设备区显隐等设备本地键一律 `sync:false`。
 fn preference_is_synced(key: &str) -> bool {
-    setting_spec(key).is_some_and(|spec| spec.owner != SettingOwner::Excluded)
+    setting_spec(key).is_some_and(|spec| match spec.owner {
+        SettingOwner::Daemon | SettingOwner::Agent | SettingOwner::Preferences => true,
+        // 集合键由 agent 按成员同步，不经偏好写入。
+        SettingOwner::Collection | SettingOwner::Excluded => false,
+    })
 }
 
 /// 解码 daemon 响应；形状不符返回 `None`（调用方据此显示错误，不得静默吞掉）。
@@ -1599,17 +1817,32 @@ mod tests {
         // 侧栏设备区显隐、窗口边界是设备本地偏好，不得随账号同步到其他设备。
         assert!(!preference_is_synced("ui.show_sidebar_devices"));
         assert!(!preference_is_synced("desktop.window.main"));
-        // 提示音偏好是设备本地键：每台设备的音频文件路径各不相同。
+        // 提示音偏好进同步目录（内置音效跨设备同步），但 `file:<绝对路径>` 值只对本设备有意义，
+        // 协议层的设备值判定负责不推送、不被云端值覆盖。
         for key in fluxdown_protocol::sound::SOUND_PREF_KEYS {
-            assert!(!preference_is_synced(key), "{key}");
+            assert!(preference_is_synced(key), "{key}");
+            let device_file = json!(format!(
+                "{}/tmp/ding.wav",
+                fluxdown_protocol::sound::SOUND_VALUE_FILE_PREFIX
+            ));
+            assert!(
+                fluxdown_protocol::is_device_value(key, &device_file),
+                "{key}"
+            );
         }
         assert!(!preference_is_synced(fluxdown_ui_theme::FONT_FAMILY_KEY));
+        assert!(!preference_is_synced(
+            fluxdown_ui_components::size_units::PREF_KEY
+        ));
         assert!(!preference_is_synced("unknown.key"));
         // 同步目录内的键（含自定义分类与带每机属性的 BT / ED2K 开关）走同步链路，
         // 由「在此设备同步的范围」按需设为本机专属。
         assert!(preference_is_synced("appearance.theme_mode"));
         assert!(preference_is_synced("bt.enable_dht"));
         assert!(preference_is_synced("custom_categories"));
+        for scope in fluxdown_protocol::sync_collections::COLLECTION_SCOPES {
+            assert!(!preference_is_synced(scope), "{scope}");
+        }
     }
 
     #[test]

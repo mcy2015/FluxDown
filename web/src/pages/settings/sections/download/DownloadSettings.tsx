@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { useT } from '../../../../i18n'
+import { HASH_ALGORITHM_LABELS } from '../../../../lib/fileHash'
 import { LATER_QUEUE_ID, MAIN_QUEUE_ID, rpc, useDaemon } from '../../../../lib/rpc'
 import type { QueueDto } from '../../../../lib/rpc'
 import { rpcErrorText } from '../../../../lib/rpcErrorText'
@@ -27,6 +28,8 @@ import {
   usePrefRaw,
   setPref,
   useSettingsReadOnly,
+  daemonSyncKey,
+  prefSyncKey,
 } from '../../kit'
 import { CATEGORY_SAVE_DIR_HISTORY_PREF, SAVE_DIR_HISTORY_ENABLED_PREF, SAVE_DIR_HISTORY_PREF, readCategorySaveDirHistory, readSaveDirHistory } from '../../../../lib/saveDirHistory'
 import { RateLimitRow } from './RateLimitField'
@@ -35,7 +38,9 @@ import { UserAgentRow } from './UserAgentField'
 import { AutoCountRow } from './AutoCountRow'
 import { RetentionRow } from './RetentionRow'
 import { CategoriesGroup } from './CategoriesGroup'
+import { SiteRequestHeadersGroup } from './SiteRequestHeadersGroup'
 
+import { Aria2OptionsEditor } from './Aria2OptionsEditor'
 const NO_QUEUES: readonly QueueDto[] = []
 const selectQueues = (daemon: { queues: readonly QueueDto[] }) => daemon.queues
 /** Radix Select 不允许空值项：用哨兵表示「默认队列」（`default_queue_id` = ''）。 */
@@ -44,18 +49,44 @@ const DEFAULT_QUEUE = '__default__'
 export function DownloadSettings() {
   const t = useT()
   const readOnly = useSettingsReadOnly()
-  return (
-    <SettingsPage title={t('settingsCatDownload')} description={t('settingsCatDownloadDesc')}>
-      <SaveLocationSection />
-      <BehaviorSection />
-      <ConnectionSection />
-      <RetrySection />
-      <SettingsSection title={t('settingsGroupAdvanced')}>
-        <UserAgentRow />
-      </SettingsSection>
-      <CategoriesGroup disabled={readOnly} />
-    </SettingsPage>
-  )
+  const tabs = [
+    {
+      id: 'general',
+      label: t('settingsTabGeneral'),
+      content: (
+        <>
+          <SaveLocationSection />
+          <BehaviorSection />
+        </>
+      ),
+    },
+    {
+      id: 'connection',
+      label: t('settingsTabConnection'),
+      content: (
+        <>
+          <ConnectionSection />
+          <RetrySection />
+        </>
+      ),
+    },
+    { id: 'files', label: t('settingsTabFiles'), content: <FilesSections /> },
+    {
+      id: 'advanced',
+      label: t('settingsGroupAdvanced'),
+      content: (
+        <>
+          <SettingsSection title={t('settingsGroupAdvanced')}>
+            <UserAgentRow />
+            <Aria2OptionsEditor />
+          </SettingsSection>
+          <SiteRequestHeadersGroup disabled={readOnly} />
+        </>
+      ),
+    },
+    { id: 'categories', label: t('customCategories'), content: <CategoriesGroup disabled={readOnly} /> },
+  ]
+  return <SettingsPage title={t('settingsCatDownload')} description={t('settingsCatDownloadDesc')} tabs={tabs} />
 }
 
 function SaveLocationSection() {
@@ -65,7 +96,7 @@ function SaveLocationSection() {
   const title = t('defaultSaveDir')
   return (
     <SettingsSection title={t('settingsGroupSaveLocation')}>
-      <SettingsRow title={title} description={optionalText(t, 'defaultSaveDirDesc')}>
+      <SettingsRow title={title} description={optionalText(t, 'defaultSaveDirDesc')} syncKey={daemonSyncKey('default_save_dir')}>
         <div className="flex w-full items-center gap-2 desktop:w-[420px]">
           <TextField value={dir} aria-label={title} className="min-w-0 flex-1 desktop:w-auto" onCommit={(next) => setDaemon('default_save_dir', next)} />
           <Button variant="outline" className="shrink-0" onClick={() => setPicking(true)}>
@@ -75,27 +106,33 @@ function SaveLocationSection() {
       </SettingsRow>
       <DirPickerDialog open={picking} onOpenChange={setPicking} initialPath={dir} onPick={(path) => setDaemon('default_save_dir', path)} />
       <PrefSwitchRow prefKey="download.remember_last_save_dir" fallback={false} titleKey="rememberLastSaveDir" descKey="rememberLastSaveDirDesc" />
-      <PrefSwitchRow prefKey={SAVE_DIR_HISTORY_ENABLED_PREF} fallback titleKey="saveDirHistory" descKey="saveDirHistoryDesc" />
-      <ClearSaveDirHistoryRow />
+      <SaveDirHistoryRow />
     </SettingsSection>
   )
 }
 
-/** 清空新建下载的保存目录历史与分类目录记忆（设备本地偏好，写 null 移除）；两者都没有记录时按钮置灰。 */
-function ClearSaveDirHistoryRow() {
+/** 「记住历史保存路径」开关 + 有记录时才出现的「清空历史记录」（保存目录历史与分类目录记忆，写 null 移除）。 */
+function SaveDirHistoryRow() {
   const t = useT()
   const readOnly = useSettingsReadOnly()
+  const enabled = usePrefBoolean(SAVE_DIR_HISTORY_ENABLED_PREF, true)
   const historyEmpty = readSaveDirHistory(usePrefRaw(SAVE_DIR_HISTORY_PREF)).length === 0
   const categoryEmpty = Object.keys(readCategorySaveDirHistory(usePrefRaw(CATEGORY_SAVE_DIR_HISTORY_PREF))).length === 0
+  const title = t('saveDirHistory')
   const clear = () => {
     setPref(SAVE_DIR_HISTORY_PREF, null)
     setPref(CATEGORY_SAVE_DIR_HISTORY_PREF, null)
   }
   return (
-    <SettingsRow title={t('clearSaveDirHistory')} description={optionalText(t, 'clearSaveDirHistoryDesc')}>
-      <Button variant="outline" className="shrink-0" disabled={readOnly || (historyEmpty && categoryEmpty)} onClick={clear}>
-        {t('clearSaveDirHistoryAction')}
-      </Button>
+    <SettingsRow title={title} description={optionalText(t, 'saveDirHistoryDesc')} syncKey={prefSyncKey(SAVE_DIR_HISTORY_ENABLED_PREF)}>
+      <div className="flex items-center gap-3">
+        {historyEmpty && categoryEmpty ? null : (
+          <Button variant="ghost" className="shrink-0" disabled={readOnly} onClick={clear}>
+            {t('clearSaveDirHistoryAction')}
+          </Button>
+        )}
+        <Switch checked={enabled} disabled={readOnly} aria-label={title} onCheckedChange={(next) => setPref(SAVE_DIR_HISTORY_ENABLED_PREF, next)} />
+      </div>
     </SettingsRow>
   )
 }
@@ -116,7 +153,7 @@ function DefaultQueueRow() {
     ...queues.map((queue) => ({ value: queue.queueId, label: queueLabel(t, queue) })),
   ]
   return (
-    <SettingsRow title={title} description={optionalText(t, 'defaultQueueSettingDesc')}>
+    <SettingsRow title={title} description={optionalText(t, 'defaultQueueSettingDesc')} syncKey={daemonSyncKey('default_queue_id')}>
       <DropdownField
         value={current === '' ? DEFAULT_QUEUE : current}
         options={options}
@@ -133,14 +170,33 @@ function BehaviorSection() {
   return (
     <SettingsSection title={t('settingsGroupBehavior')}>
       <PrefSwitchRow prefKey="download.silent_download" fallback={false} titleKey="silentDownload" descKey="silentDownloadDesc" />
-      {silent ? <PrefSwitchRow prefKey="download.silent_skip_selection" fallback={false} titleKey="silentSkipSelection" descKey="silentSkipSelectionDesc" /> : null}
-      <DaemonSwitchRow configKey="use_server_time" titleKey="useServerTime" descKey="useServerTimeDesc" />
-      <DaemonEnumRow configKey="file_exists_behavior" titleKey="fileExistsBehavior" descKey="fileExistsBehaviorDesc" labelPrefix="fileExists" />
-      <DaemonEnumRow configKey="file_missing_action" titleKey="fileMissingAction" descKey="fileMissingActionDesc" labelPrefix="fileMissing" />
-      <RetentionRow />
-      <DaemonSwitchRow configKey="idle_file_scan" titleKey="idleFileScan" descKey="idleFileScanDesc" />
+      {silent ? (
+        <>
+          <PrefSwitchRow prefKey="download.silent_auto_category" fallback={true} titleKey="silentAutoCategory" descKey="silentAutoCategoryDesc" />
+          <PrefSwitchRow prefKey="download.silent_skip_selection" fallback={false} titleKey="silentSkipSelection" descKey="silentSkipSelectionDesc" />
+        </>
+      ) : null}
       <DefaultQueueRow />
     </SettingsSection>
+  )
+}
+
+function FilesSections() {
+  const t = useT()
+  return (
+    <>
+      <SettingsSection title={t('settingsGroupFileHandling')}>
+        <DaemonEnumRow configKey="file_exists_behavior" titleKey="fileExistsBehavior" descKey="fileExistsBehaviorDesc" labelPrefix="fileExists" />
+        <DaemonSwitchRow configKey="use_server_time" titleKey="useServerTime" descKey="useServerTimeDesc" />
+        <DaemonSwitchRow configKey="hash_after_download" titleKey="hashAfterDownload" descKey="hashAfterDownloadDesc" />
+        <DaemonEnumRow configKey="hash_algorithm" titleKey="hashAlgorithm" descKey="hashAlgorithmDesc" labels={HASH_ALGORITHM_LABELS} />
+      </SettingsSection>
+      <SettingsSection title={t('settingsGroupTaskRecords')}>
+        <DaemonEnumRow configKey="file_missing_action" titleKey="fileMissingAction" descKey="fileMissingActionDesc" labelPrefix="fileMissing" />
+        <RetentionRow />
+        <DaemonSwitchRow configKey="idle_file_scan" titleKey="idleFileScan" descKey="idleFileScanDesc" />
+      </SettingsSection>
+    </>
   )
 }
 
@@ -199,6 +255,7 @@ function ConnectionSection() {
         footer={(segments) => <ThreadsRiskCallout segments={segments} contentClassName="pb-3" />}
       />
       {autoSegments ? <DaemonNumberRow configKey="auto_max_connections" titleKey="autoMaxConnections" descKey="autoMaxConnectionsDesc" /> : null}
+      <DaemonSwitchRow configKey="cdn_crowd_enabled" titleKey="cdnCrowdEnabled" descKey="cdnCrowdEnabledDesc" />
       <DaemonSwitchRow configKey="cdn_multi_enabled" titleKey="cdnMultiEnabled" descKey="cdnMultiEnabledDesc" />
       {cdnMulti ? <AutoCountRow configKey="cdn_max_nodes" customDefault={2} titleKey="cdnMaxNodes" descKey="cdnMaxNodesDesc" /> : null}
       <MultiNicRow />
@@ -215,7 +272,7 @@ function MultiNicRow() {
   const title = t('multiNicEnabled')
   const checked = useDaemonBool('multi_nic_enabled')
   return (
-    <SettingsRow title={title} description={optionalText(t, 'multiNicEnabledDesc')} help={`${t('multiNicHelpTitle')}\n${t('multiNicHelp')}`} compact>
+    <SettingsRow title={title} description={optionalText(t, 'multiNicEnabledDesc')} help={`${t('multiNicHelpTitle')}\n${t('multiNicHelp')}`} compact syncKey={daemonSyncKey('multi_nic_enabled')}>
       <Switch checked={checked} onCheckedChange={(next) => setDaemonBool('multi_nic_enabled', next)} aria-label={title} />
     </SettingsRow>
   )

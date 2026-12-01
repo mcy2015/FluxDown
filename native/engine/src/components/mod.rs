@@ -5,13 +5,17 @@
 //! 正交的信任模型，本模块不与插件系统的脚本执行交互——但已安装的组件会被
 //! 授权插件经 `flux.ffmpeg` / `flux.ytdlp` 门面调用（见 [`crate::plugin`]）。
 //!
-//! - [`ffmpeg`]：音视频处理，服务 DASH/轨对任务的 mux（BtbN 归档，解压取单文件）。
+//! - [`ffmpeg`]：音视频处理，服务 DASH/轨对任务的 mux（FFmpeg-Builds 归档，解压取单文件）。
 //! - [`ytdlp`]：站点媒体提取器，服务插件 resolve 平面的直链提取（单文件二进制）。
 //!
 //! 两者共用同一套路径来源模型（[`ComponentSource`]，manual→managed→system）、
 //! 错误类型（[`ComponentError`]）与安装底座（[`download_to_file`]/[`fetch_github_json`]）。
 
 mod ffmpeg;
+#[cfg(feature = "components")]
+mod segmented;
+#[cfg(windows)]
+mod windows_path;
 mod ytdlp;
 
 pub use ffmpeg::*;
@@ -25,12 +29,13 @@ use std::path::PathBuf;
 /// `ghproxy`/`gh-proxy` 类反代的基址），非空时替换掉请求 URL 里的
 /// `https://api.github.com` 或 `https://github.com` 前缀（含 Release JSON
 /// 查询与资产直链下载两条路径）。空值（默认）= 不改写，直连 GitHub。
+/// 插件市场（索引与插件包下载，#847）复用同一配置。
 pub const CONFIG_COMPONENT_MIRROR_BASE: &str = "component_mirror_base";
 
 /// 把 `url` 的 `https://api.github.com` / `https://github.com` 前缀替换为
 /// `mirror_base`（trim 首尾空白与末尾 `/`）。`mirror_base` 为空则原样返回。
 /// 纯函数，不做网络/IO，便于测试。
-#[cfg(any(feature = "components", test))]
+#[cfg(any(feature = "components", feature = "plugins", test))]
 pub(crate) fn apply_component_mirror(url: &str, mirror_base: &str) -> String {
     let mirror_base = mirror_base.trim().trim_end_matches('/');
     if mirror_base.is_empty() {
@@ -47,7 +52,7 @@ pub(crate) fn apply_component_mirror(url: &str, mirror_base: &str) -> String {
 /// 读取用户配置的组件镜像基址（[`CONFIG_COMPONENT_MIRROR_BASE`]）；未设置
 /// 或读取失败均返回空串（= 不改写，直连 GitHub），不让配置读取失败阻断
 /// 安装流程。
-#[cfg(feature = "components")]
+#[cfg(any(feature = "components", feature = "plugins"))]
 pub(crate) async fn component_mirror_base(db: &crate::db::Db) -> String {
     db.get_config(CONFIG_COMPONENT_MIRROR_BASE)
         .await
@@ -110,22 +115,25 @@ pub enum ComponentError {
 const FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 #[cfg(all(unix, not(target_os = "macos")))]
 const FALLBACK_DIRS: &[&str] = &["/usr/local/bin"];
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 const FALLBACK_DIRS: &[&str] = &[];
 
-/// 扫描系统 PATH 寻找指定可执行文件（含 Windows 的 `.exe` 后缀由调用方带入）。
+/// 查找指定可执行文件（Windows 的 `.exe` 后缀由调用方带入）。
 ///
-/// PATH 扫描失败时，在类 Unix 平台回退探测 [`FALLBACK_DIRS`]（Homebrew 等
-/// 固定安装目录），不改变 PATH 内目录的优先级。
+/// 优先扫描进程继承的 PATH；Windows 未命中时读取最新的系统/用户 PATH，
+/// 类 Unix 未命中时才查找 Homebrew 等常用目录。
 pub fn find_in_path(binary_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH");
-    let path_dirs = path_var
-        .as_deref()
-        .map(std::env::split_paths)
-        .into_iter()
-        .flatten();
-    let fallback = FALLBACK_DIRS.iter().map(PathBuf::from);
-    find_in_dirs(path_dirs.chain(fallback), binary_name)
+    find_in_dirs(path_var.iter().flat_map(std::env::split_paths), binary_name)
+        .or_else(|| find_in_fallback_path(binary_name))
+}
+
+#[cfg(windows)]
+use windows_path::find as find_in_fallback_path;
+
+#[cfg(not(windows))]
+fn find_in_fallback_path(binary_name: &str) -> Option<PathBuf> {
+    find_in_dirs(FALLBACK_DIRS.iter().map(PathBuf::from), binary_name)
 }
 
 /// 按给定顺序在目录列表中查找第一个存在的 `dir/binary_name` 常规文件；
@@ -222,38 +230,24 @@ pub(crate) async fn fetch_github_json(
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| ComponentError::Http(e.to_string()))?;
+        .map_err(|e| ComponentError::Http(format!("API request failed: {}", e.without_url())))?;
     if !resp.status().is_success() {
         return Err(ComponentError::Http(format!(
-            "GitHub API returned {}",
+            "API returned {}",
             resp.status()
         )));
     }
-    resp.json::<serde_json::Value>()
-        .await
-        .map_err(|e| ComponentError::Http(e.to_string()))
-}
-
-/// [`fetch_github_json`]，但先按用户配置的 [`CONFIG_COMPONENT_MIRROR_BASE`]
-/// 改写 `url`（675#1）：改写后请求失败（或未配置，改写后与原 URL 相同，或镜像
-/// 不是 https）都回退直连原始 `url`，不让一次镜像故障拖垮整个安装流程。
-#[cfg(feature = "components")]
-pub(crate) async fn fetch_github_json_with_mirror(
-    clients: &crate::egress::RoutedClients,
-    url: &str,
-    mirror_base: &str,
-) -> Result<serde_json::Value, ComponentError> {
-    if let Some(mirrored) = https_mirror_url(url, mirror_base)
-        && let Ok(v) = fetch_github_json(clients, &mirrored).await
-    {
-        return Ok(v);
-    }
-    fetch_github_json(clients, url).await
+    resp.json::<serde_json::Value>().await.map_err(|e| {
+        ComponentError::Http(format!(
+            "API response could not be read: {}",
+            e.without_url()
+        ))
+    })
 }
 
 /// 镜像改写后的 URL：仅当确实改写且镜像为 https 才返回；http 镜像一律忽略
 /// （退回直连），避免明文链路上的篡改/降级。
-#[cfg(any(feature = "components", test))]
+#[cfg(any(feature = "components", feature = "plugins", test))]
 pub(crate) fn https_mirror_url(url: &str, mirror_base: &str) -> Option<String> {
     let mirrored = apply_component_mirror(url, mirror_base);
     (mirrored != url && mirrored.to_ascii_lowercase().starts_with("https://")).then_some(mirrored)
@@ -277,6 +271,21 @@ pub(crate) fn require_upstream_asset_url(url: &str, prefix: &str) -> Result<(), 
             "asset url is not under the upstream release path: {url}"
         )))
     }
+}
+
+#[cfg(feature = "components")]
+fn release_asset_url<'a>(
+    assets: &'a [serde_json::Value],
+    name: &str,
+    upstream_prefix: &str,
+) -> Result<&'a str, ComponentError> {
+    let url = assets
+        .iter()
+        .find(|asset| asset["name"].as_str() == Some(name))
+        .and_then(|asset| asset["browser_download_url"].as_str())
+        .ok_or_else(|| ComponentError::NotFound(format!("asset {name}")))?;
+    require_upstream_asset_url(url, upstream_prefix)?;
+    Ok(url)
 }
 
 /// 解析 `sha256sum` 风格校验文件（`<hex>  <name>` / `<hex> *<name>`），取 `name`
@@ -351,32 +360,92 @@ async fn fetch_text(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// 官网组件版本镜像的基地址。版本列表拉取优先经此转发（服务端持 token +
-/// 24h 缓存，规避 GitHub 匿名 API 每 IP 60/h 限流与直连 api.github.com 的
-/// 网络问题），失败依次回退用户配置的镜像（若有）与直连 GitHub。
+/// 官网组件版本镜像：服务端持 token，并缓存响应以缓解 GitHub 匿名 API 限流。
 #[cfg(feature = "components")]
 const MIRROR_BASE: &str = "https://fluxdown.com/api/components";
 
-/// 版本列表专用：优先经官网镜像 `MIRROR_BASE/<component>` 拉取（返回原样
-/// GitHub JSON）；失败则经 [`fetch_github_json_with_mirror`] 依次尝试用户
-/// 配置的镜像与直连 `github_url`。二进制下载不走此路径。
 #[cfg(feature = "components")]
-pub(crate) async fn fetch_versions_json(
+fn official_versions_url(component: &str) -> String {
+    format!("{MIRROR_BASE}/{component}")
+}
+
+/// 版本列表与 FFmpeg 安装元数据：镜像 → 官网缓存 → 直连 GitHub。
+#[cfg(feature = "components")]
+async fn fetch_versions_metadata<T>(
     clients: &crate::egress::RoutedClients,
     component: &str,
     github_url: &str,
     mirror_base: &str,
-) -> Result<serde_json::Value, ComponentError> {
-    let official_mirror = format!("{MIRROR_BASE}/{component}");
-    if let Ok(v) = fetch_github_json(clients, &official_mirror).await {
-        return Ok(v);
-    }
-    fetch_github_json_with_mirror(clients, github_url, mirror_base).await
+    select: impl Fn(&serde_json::Value) -> Result<T, ComponentError>,
+) -> Result<T, ComponentError> {
+    fetch_versions_from_sources(
+        component,
+        github_url,
+        mirror_base,
+        |url| async move { fetch_github_json(clients, &url).await },
+        select,
+    )
+    .await
 }
 
-/// 流式下载载荷到 `dest` 并校验 SHA-256（`expected_sha256`，小写 hex），
+#[cfg(feature = "components")]
+async fn fetch_versions_from_sources<T, Fut>(
+    component: &str,
+    github_url: &str,
+    mirror_base: &str,
+    fetch: impl FnMut(String) -> Fut,
+    select: impl Fn(&serde_json::Value) -> Result<T, ComponentError>,
+) -> Result<T, ComponentError>
+where
+    Fut: std::future::Future<Output = Result<serde_json::Value, ComponentError>>,
+{
+    fetch_release_metadata(
+        [
+            (
+                "configured mirror",
+                https_mirror_url(github_url, mirror_base),
+            ),
+            ("official cache", Some(official_versions_url(component))),
+        ],
+        ("direct GitHub API", github_url),
+        fetch,
+        select,
+    )
+    .await
+}
+
+/// 尝试各来源，只有元数据通过选取才停止回退。
+#[cfg(feature = "components")]
+async fn fetch_release_metadata<T, Fut>(
+    fallbacks: [(&str, Option<String>); 2],
+    last: (&str, &str),
+    mut fetch: impl FnMut(String) -> Fut,
+    select: impl Fn(&serde_json::Value) -> Result<T, ComponentError>,
+) -> Result<T, ComponentError>
+where
+    Fut: std::future::Future<Output = Result<serde_json::Value, ComponentError>>,
+{
+    let mut failures = Vec::new();
+    let sources = fallbacks
+        .into_iter()
+        .filter_map(|(source, url)| url.map(|url| (source, url)))
+        .chain(std::iter::once_with(|| (last.0, last.1.to_owned())));
+    for (source, url) in sources {
+        match fetch(url).await.and_then(|release| select(&release)) {
+            Ok(metadata) => return Ok(metadata),
+            Err(error) => failures.push(format!("{source}: {error}")),
+        }
+    }
+    Err(ComponentError::Http(format!(
+        "release metadata unavailable ({})",
+        failures.join("; ")
+    )))
+}
+
+/// 下载载荷到 `dest` 并校验 SHA-256（`expected_sha256`，小写 hex），
 /// `progress(downloaded, total)` 上报进度（total=0 未知）。ffmpeg 归档 / yt-dlp
-/// 单二进制安装共用；每 256KB 上报一次避免信号风暴。
+/// 单二进制安装共用；每 256KB 上报一次避免信号风暴。服务器支持 Range 时多段并发、
+/// 单段断点重试，否则单流（见 [`segmented`]，#453）。
 ///
 /// 依次尝试：用户配置的 [`CONFIG_COMPONENT_MIRROR_BASE`] 镜像（675#1，仅 https）→
 /// 统一出口的插件改写地址（[`crate::egress::Egress::route_verified`]，如 GitHub 加速）→
@@ -438,50 +507,8 @@ async fn download_to_file_from(
     dest: &std::path::Path,
     progress: &(dyn Fn(u64, u64) + Send + Sync),
 ) -> Result<String, ComponentError> {
-    use futures_util::StreamExt;
-    use sha2::{Digest, Sha256};
-    use tokio::io::AsyncWriteExt;
-
     let client = client_for(clients, &attempt.url).await?;
-    let mut request = client.get(&attempt.url).header("User-Agent", "FluxDown");
-    for (name, value) in &attempt.headers {
-        request = request.header(name.as_str(), value.as_str());
-    }
-    let resp = request
-        .send()
-        .await
-        .map_err(|e| ComponentError::Http(e.to_string()))?;
-    if !resp.status().is_success() {
-        return Err(ComponentError::Http(format!(
-            "download returned {}",
-            resp.status()
-        )));
-    }
-    let total = resp.content_length().unwrap_or(0);
-    let mut file = tokio::fs::File::create(dest)
-        .await
-        .map_err(|e| ComponentError::Io(e.to_string()))?;
-    let mut hasher = Sha256::new();
-    let mut stream = resp.bytes_stream();
-    let mut downloaded: u64 = 0;
-    let mut last_report: u64 = 0;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| ComponentError::Http(e.to_string()))?;
-        hasher.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| ComponentError::Io(e.to_string()))?;
-        downloaded += chunk.len() as u64;
-        if downloaded - last_report >= 256 * 1024 || downloaded == total {
-            progress(downloaded, total);
-            last_report = downloaded;
-        }
-    }
-    file.flush()
-        .await
-        .map_err(|e| ComponentError::Io(e.to_string()))?;
-    progress(downloaded, total);
-    Ok(hex::encode(hasher.finalize()))
+    segmented::fetch_to_file(&client, attempt, dest, progress, &segmented::SEGMENT_POLICY).await
 }
 
 /// 组件安装的 HTTP 客户端集合：统一出口按当前全局代理与站点规则装配。
@@ -578,10 +605,11 @@ mod tests {
     // 配置后改写 github.com 前缀（资产直链下载）；末尾 `/` 与首尾空白容错。
     #[test]
     fn apply_component_mirror_rewrites_asset_download_host() {
-        let url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg.zip";
+        let url =
+            "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg.zip";
         assert_eq!(
             apply_component_mirror(url, "  https://ghproxy.example.com/gh/  "),
-            "https://ghproxy.example.com/gh/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg.zip"
+            "https://ghproxy.example.com/gh/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg.zip"
         );
     }
 

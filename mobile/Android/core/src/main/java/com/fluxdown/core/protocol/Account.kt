@@ -597,8 +597,12 @@ object AccountRules {
         "linkUnavailable" -> "errReasonLinkUnavailable"
         "targetDeviceOffline" -> "errReasonTargetDeviceOffline"
         "taskStateConflict" -> "errReasonTaskStateConflict"
+        "remoteTaskGone" -> "errReasonRemoteTaskGone"
         "taskDeviceMismatch" -> "errReasonTaskDeviceMismatch"
         "saveDirUnavailable" -> "errReasonSaveDirUnavailable"
+        "syncInvalidHeaders" -> "errReasonSyncInvalidHeaders"
+        "syncCredentialRequired" -> "errReasonSyncCredentialRequired"
+        "syncFeatureMissing" -> "errReasonSyncFeatureMissing"
         else -> null
     }
 

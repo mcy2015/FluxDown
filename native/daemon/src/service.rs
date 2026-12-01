@@ -12,18 +12,20 @@ use fluxdown_engine::log_info;
 use fluxdown_protocol::method;
 use fluxdown_protocol::{
     ApplicationErrorCode, CREATE_TASKS_BATCH_ID_MAX_LEN, CREATE_TASKS_MAX_ITEMS,
-    CdnConfigApplyParams, CdnReportAckParams, CreateGroupRequest, CreateQueueRequest,
-    DaemonConfigPatch, DaemonCreateTaskParams, DaemonCreateTasksParams, DaemonCreateTasksResult,
-    DaemonDeleteTasksParams, DaemonTaskIdsParams, MigrationAckParams, RpcErrorData, RpcErrorObject,
-    RpcRequest, RpcResponse, SelectionResolutionDto, ServiceHello, SiteAuthCredentialDto,
-    SiteAuthDeleteParams, SiteAuthMatchParams, SnapshotBody, TaskActivityQuery,
-    TaskSpeedHistoryQuery,
+    CdnConfigApplyParams, CdnReportAckParams, CreateGroupRequest, CreateGroupResponse,
+    CreateQueueRequest, DaemonConfigPatch, DaemonCreateTaskParams, DaemonCreateTasksParams,
+    DaemonCreateTasksResult, DaemonDeleteTasksParams, DaemonTaskIdsParams, MigrationAckParams,
+    RpcErrorData, RpcErrorObject, RpcRequest, RpcResponse, SelectionResolutionDto, ServiceHello,
+    SiteAuthCredentialDto, SiteAuthDeleteParams, SiteAuthMatchParams, SnapshotBody,
+    TaskActivityQuery, TaskSpeedHistoryQuery,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::actor::{ActorCallError, ActorError, ActorOperation, ActorResult, DaemonActorHandle};
+use crate::actor::{
+    ActorCallError, ActorError, ActorOperation, ActorResult, DaemonActorHandle, SeedLocalOptions,
+};
 use crate::blob_store::{BlobKind, BlobStore};
 use crate::config::demo_allows;
 use crate::event_hub::DaemonEventHub;
@@ -32,6 +34,43 @@ use crate::selection::DaemonSelection;
 /// `daemon.task.seedLocal` 读取现成 `.torrent` 的大小上限。
 #[cfg(feature = "bt")]
 const SEED_LOCAL_TORRENT_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// `daemon.task.seedLocal` 的生成种子参数 → 引擎选项；不合法的字段在哈希之前就报出来。
+#[cfg(feature = "bt")]
+fn seed_local_build_options(
+    params: &fluxdown_protocol::DaemonSeedLocalParams,
+) -> Result<fluxdown_engine::bt_local_seed::TorrentBuildOptions, RpcErrorObject> {
+    use fluxdown_engine::bt_local_seed::{InvalidBuildOption, TorrentBuildOptions, TorrentFormat};
+    let version = match params.version.trim().to_ascii_lowercase().as_str() {
+        "" | "v1" => TorrentFormat::V1,
+        "v2" => TorrentFormat::V2,
+        "hybrid" => TorrentFormat::Hybrid,
+        _ => {
+            return Err(invalid_argument(
+                "version",
+                "version must be v1, v2 or hybrid",
+            ));
+        }
+    };
+    let options = TorrentBuildOptions {
+        trackers: params.trackers.clone(),
+        version,
+        private: params.private,
+        piece_length: (params.piece_length != 0).then_some(params.piece_length),
+        web_seeds: params.web_seeds.clone(),
+        comment: params.comment.clone(),
+        source: params.source.clone(),
+        created_by: format!("FluxDown {}", fluxdown_protocol::APP_VERSION),
+    };
+    options.validate().map_err(|error| {
+        let field = match error {
+            InvalidBuildOption::PieceLength(_) => "pieceLength",
+            InvalidBuildOption::WebSeed(_) | InvalidBuildOption::TooManyWebSeeds => "webSeeds",
+        };
+        invalid_argument(field, &error.to_string())
+    })?;
+    Ok(options)
+}
 
 /// daemon 运行时共享服务。
 pub struct DaemonService {
@@ -156,6 +195,20 @@ impl DaemonService {
             .inspect(|snapshot| snapshot.task(task_id).cloned())
     }
 
+    /// Read a plugin PNG resource scoped to a live view session.
+    #[must_use]
+    pub fn plugin_image(&self, session: &str, id: &str) -> Option<Arc<[u8]>> {
+        #[cfg(feature = "plugins")]
+        {
+            self.plugin_manager.as_ref()?.view_image(session, id)
+        }
+        #[cfg(not(feature = "plugins"))]
+        {
+            let _ = (session, id);
+            None
+        }
+    }
+
     /// 分发 hello 后的连接级 RPC 调用。
     pub async fn call(
         &self,
@@ -270,6 +323,102 @@ impl DaemonService {
                     Err(error) => Err(actor_error(error)),
                 }
             }
+            method::DAEMON_BT_PORT_STATUS => {
+                match self.actor.execute(ActorOperation::BtPortStatus).await {
+                    Ok(ActorResult::BtPortStatus(status)) => to_value(*status),
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
+            method::DAEMON_TASK_REANNOUNCE => {
+                let params = parse_params::<fluxdown_protocol::DaemonBtStatusParams>(params)?;
+                self.execute_unit(ActorOperation::ReannounceTask {
+                    task_id: params.task_id,
+                })
+                .await
+            }
+            method::DAEMON_TASK_ADD_WEB_SEED => {
+                let params = parse_params::<fluxdown_protocol::AddTaskWebSeedParams>(params)?;
+                self.execute_unit(ActorOperation::AddTaskWebSeed {
+                    task_id: params.task_id,
+                    url: params.url,
+                })
+                .await
+            }
+            method::DAEMON_TASK_BT_FILES => {
+                let params = parse_params::<fluxdown_protocol::DaemonBtStatusParams>(params)?;
+                match self
+                    .actor
+                    .execute(ActorOperation::BtTaskFiles {
+                        task_id: params.task_id,
+                    })
+                    .await
+                {
+                    Ok(ActorResult::BtFiles(files)) => to_value(*files),
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
+            method::DAEMON_TASK_SET_FILE_PRIORITIES => {
+                let params =
+                    parse_params::<fluxdown_protocol::SetTaskFilePrioritiesParams>(params)?;
+                self.execute_unit(ActorOperation::SetTaskFilePriorities {
+                    task_id: params.task_id,
+                    priorities: params
+                        .priorities
+                        .into_iter()
+                        .map(|entry| (entry.index, entry.priority))
+                        .collect(),
+                })
+                .await
+            }
+            method::DAEMON_TASK_RENAME_BT_FILE => {
+                let params = parse_params::<fluxdown_protocol::RenameBtFileParams>(params)?;
+                if params.path.trim().is_empty() {
+                    return Err(invalid_argument("path", "the new path must not be empty"));
+                }
+                self.execute_unit(ActorOperation::RenameBtFile {
+                    task_id: params.task_id,
+                    index: params.index,
+                    path: params.path,
+                })
+                .await
+            }
+            method::DAEMON_TASK_RECHECK => {
+                let params = parse_params::<fluxdown_protocol::DaemonBtStatusParams>(params)?;
+                self.execute_unit(ActorOperation::RecheckTask {
+                    task_id: params.task_id,
+                })
+                .await
+            }
+            method::DAEMON_TASK_MOVE_STORAGE => {
+                let params = parse_params::<fluxdown_protocol::MoveTaskStorageParams>(params)?;
+                if params.save_dir.trim().is_empty() {
+                    return Err(invalid_argument(
+                        "saveDir",
+                        "the destination folder must not be empty",
+                    ));
+                }
+                self.execute_unit(ActorOperation::MoveTaskStorage {
+                    task_id: params.task_id,
+                    save_dir: params.save_dir,
+                })
+                .await
+            }
+            method::DAEMON_TASK_ED2K_STATUS => {
+                let params = parse_params::<fluxdown_protocol::DaemonEd2kStatusParams>(params)?;
+                match self
+                    .actor
+                    .execute(ActorOperation::Ed2kStatus {
+                        task_id: params.task_id,
+                    })
+                    .await
+                {
+                    Ok(ActorResult::Ed2kStatus(status)) => to_value(*status),
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
             method::DAEMON_TASK_TORRENT_SHARE => {
                 let params = parse_params::<fluxdown_protocol::DaemonTorrentShareParams>(params)?;
                 match self
@@ -286,6 +435,21 @@ impl DaemonService {
                 }
             }
             method::DAEMON_TASK_CREATE_MANY => self.create_tasks(params).await,
+            method::DAEMON_TASK_SAVE_HTML => {
+                let params = parse_params::<IdParams>(params)?;
+                self.demo_forbid("saving HTML responses")?;
+                match self
+                    .actor
+                    .execute(ActorOperation::SaveHtmlResponse { task_id: params.id })
+                    .await
+                {
+                    Ok(ActorResult::Created(task_id)) => {
+                        to_value(fluxdown_protocol::CreatedTask { task_id })
+                    }
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
             method::DAEMON_TASK_PAUSE => {
                 let params = parse_params::<IdParams>(params)?;
                 self.execute_unit(ActorOperation::PauseTask { task_id: params.id })
@@ -330,6 +494,31 @@ impl DaemonService {
                 })
                 .await
             }
+            method::DAEMON_TASK_SET_PROXY => {
+                let params = parse_params::<fluxdown_protocol::SetTaskProxyParams>(params)?;
+                self.execute_unit(ActorOperation::SetTaskProxy {
+                    task_id: params.task_id,
+                    proxy_url: params.proxy_url,
+                })
+                .await
+            }
+            method::DAEMON_TASK_EDIT_INFO => {
+                let params = parse_params::<IdParams>(params)?;
+                let snapshot = fluxdown_engine::task_edit::snapshot(&self.db, &params.id)
+                    .await
+                    .map_err(internal_error)?;
+                serde_json::to_value(fluxdown_engine_protocol::task_edit_snapshot_to_dto(
+                    snapshot,
+                ))
+                .map_err(|error| internal_error(format!("{error:#}")))
+            }
+            method::DAEMON_TASK_EDIT => {
+                let params = parse_params::<fluxdown_protocol::EditTaskParams>(params)?;
+                self.execute_unit(ActorOperation::EditTask(Box::new(
+                    fluxdown_engine_protocol::task_edit_to_engine(params),
+                )))
+                .await
+            }
             method::DAEMON_TASK_DELETE => {
                 let params = parse_params::<DeleteParams>(params)?;
                 self.execute_unit(ActorOperation::DeleteTask {
@@ -337,6 +526,27 @@ impl DaemonService {
                     delete_files: params.delete_files,
                 })
                 .await
+            }
+            method::DAEMON_TASK_CLEAR_FILE => {
+                let params = parse_params::<IdParams>(params)?;
+                self.execute_unit(ActorOperation::ClearTaskFile { task_id: params.id })
+                    .await
+            }
+            method::DAEMON_TASK_RESTART_FILE => {
+                let params = parse_params::<RestartFileParams>(params)?;
+                let operation = ActorOperation::RestartMissingFile {
+                    task_id: params.id,
+                    recreate_if_present: params.recreate_if_present,
+                };
+                if params.recreate_if_present {
+                    match self.actor.execute(operation).await {
+                        Ok(ActorResult::Boolean(recreate)) => Ok(json!(recreate)),
+                        Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                        Err(error) => Err(actor_error(error)),
+                    }
+                } else {
+                    self.execute_unit(operation).await
+                }
             }
             method::DAEMON_TASK_PAUSE_ALL => self.execute_unit(ActorOperation::PauseAll).await,
             method::DAEMON_TASK_RESUME_ALL => self.execute_unit(ActorOperation::ResumeAll).await,
@@ -353,6 +563,40 @@ impl DaemonService {
                 })
                 .await
             }
+            method::DAEMON_TASK_SET_PIECE_PICKING => {
+                let params = parse_params::<fluxdown_protocol::SetTaskPiecePickingParams>(params)?;
+                self.execute_unit(ActorOperation::SetTaskPiecePicking {
+                    task_id: params.task_id,
+                    sequential: params.sequential,
+                    first_last_pieces_first: params.first_last_pieces_first,
+                })
+                .await
+            }
+            method::DAEMON_TASK_SET_BT_LIMITS => {
+                let params = parse_params::<fluxdown_protocol::SetTaskBtLimitsParams>(params)?;
+                for (field, value) in [
+                    ("downloadLimitBps", params.download_limit_bps),
+                    ("uploadLimitBps", params.upload_limit_bps),
+                ] {
+                    if value.is_some_and(|bps| bps < 0) {
+                        return Err(invalid_argument(field, "speed limits must not be negative"));
+                    }
+                }
+                self.execute_unit(ActorOperation::SetTaskBtLimits {
+                    task_id: params.task_id,
+                    download_limit_bps: params.download_limit_bps,
+                    upload_limit_bps: params.upload_limit_bps,
+                })
+                .await
+            }
+            method::DAEMON_TASK_SET_SUPER_SEEDING => {
+                let params = parse_params::<fluxdown_protocol::SetTaskSuperSeedingParams>(params)?;
+                self.execute_unit(ActorOperation::SetTaskSuperSeeding {
+                    task_id: params.task_id,
+                    enabled: params.enabled,
+                })
+                .await
+            }
             method::DAEMON_TASK_VERIFY => {
                 let params = parse_params::<IdParams>(params)?;
                 match self
@@ -361,6 +605,28 @@ impl DaemonService {
                     .await
                 {
                     Ok(ActorResult::TaskVerify(result)) => to_value(result),
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
+            method::DAEMON_TASK_HASH => {
+                let params = parse_params::<fluxdown_protocol::DaemonTaskHashParams>(params)?;
+                let algorithm = fluxdown_engine::file_hash::HashAlgorithm::parse(&params.algorithm)
+                    .ok_or_else(|| {
+                        invalid_argument(
+                            "algorithm",
+                            &format!("unsupported hash algorithm: {}", params.algorithm),
+                        )
+                    })?;
+                match self
+                    .actor
+                    .execute(ActorOperation::HashTask {
+                        task_id: params.task_id,
+                        algorithm,
+                    })
+                    .await
+                {
+                    Ok(ActorResult::TaskHash(result)) => to_value(result),
                     Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
                     Err(error) => Err(actor_error(error)),
                 }
@@ -386,6 +652,20 @@ impl DaemonService {
                     delete_files: params.delete_files,
                 })
                 .await
+            }
+            method::DAEMON_TASK_CLEAN_UNFINISHED => {
+                let params = parse_params::<DaemonTaskIdsParams>(params)?;
+                match self
+                    .actor
+                    .execute(ActorOperation::CleanUnfinishedTasks {
+                        task_ids: params.task_ids,
+                    })
+                    .await
+                {
+                    Ok(ActorResult::CleanedUnfinished(deleted)) => to_value(deleted),
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
             }
             method::DAEMON_QUEUE_LIST => {
                 to_value(self.events.inspect(|snapshot| snapshot.queues.clone()))
@@ -514,7 +794,10 @@ impl DaemonService {
                     })
                     .await
                 {
-                    Ok(ActorResult::Created(group_id)) => to_value(json!({ "groupId": group_id })),
+                    Ok(ActorResult::GroupCreated(created)) => to_value(CreateGroupResponse {
+                        group_id: created.group_id().unwrap_or_default().to_owned(),
+                        task_id: created.task_id().unwrap_or_default().to_owned(),
+                    }),
                     Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
                     Err(error) => Err(actor_error(error)),
                 }
@@ -533,6 +816,42 @@ impl DaemonService {
             }
             method::DAEMON_CONFIG_GET => {
                 to_value(self.events.inspect(|snapshot| snapshot.config.clone()))
+            }
+            method::DAEMON_CONFIG_ARIA2_OPTIONS => {
+                use fluxdown_protocol::aria2_options::{
+                    Aria2OptionsRequest, Aria2OptionsResponse, export, parse,
+                };
+                let request = parse_params::<Aria2OptionsRequest>(params)?;
+                let snapshot = self.events.inspect(|snapshot| snapshot.config.clone());
+                let parsed = match request.text.as_deref() {
+                    Some(text) => parse(text),
+                    None => export(&snapshot.values).and_then(|text| parse(&text)),
+                };
+                let preview = parsed.and_then(|values| {
+                    // The eventual write repeats domain validation and checks the revision.
+                    crate::config::validate_config_patch(&values)
+                        .map_err(|error| error.to_string())?;
+                    let mut effective = snapshot.values.clone();
+                    effective.extend(values.clone());
+                    export(&effective).map(|text| (text, values))
+                });
+                let (text, values, error) = match preview {
+                    Ok((text, values)) => (text, values, None),
+                    Err(error) => (
+                        request.text.unwrap_or_default(),
+                        Default::default(),
+                        Some(error),
+                    ),
+                };
+                let defaults = export(&Default::default())
+                    .map_err(|error| internal_error(error.to_string()))?;
+                to_value(Aria2OptionsResponse {
+                    text,
+                    defaults,
+                    values,
+                    revision: snapshot.revision,
+                    error,
+                })
             }
             method::DAEMON_CONFIG_PATCH => {
                 let patch = parse_params::<DaemonConfigPatch>(params)?;
@@ -729,6 +1048,40 @@ impl DaemonService {
                     Err(error) => Err(actor_error(error)),
                 }
             }
+            method::DAEMON_RSS_GET_IMAGE => {
+                use base64::Engine as _;
+                let params = parse_params::<RssImageParams>(params)?;
+                let url = self
+                    .db
+                    .rss_item(&params.source_id, &params.guid)
+                    .await
+                    .map_err(|error| internal_error(format!("{error:#}")))?
+                    .and_then(|item| item.image_urls)
+                    .and_then(|urls| urls.into_iter().nth(usize::from(params.index)))
+                    .ok_or_else(|| internal_error("RSS image unavailable".to_owned()))?;
+                let png = fluxdown_engine::rss::preview::load(&self.egress, &url)
+                    .await
+                    .map_err(|error| {
+                        let message = "RSS image could not be loaded";
+                        if error.is::<fluxdown_engine::rss::preview::ProxyDestinationUnverifiable>()
+                        {
+                            RpcErrorObject::application(
+                                message,
+                                RpcErrorData::new(ApplicationErrorCode::Unavailable, false)
+                                    .with_reason(
+                                        fluxdown_protocol::ErrorReason::RssImageProxyUnverifiable,
+                                    ),
+                            )
+                        } else {
+                            // Clients only show a generic failure; keep the cause diagnosable.
+                            fluxdown_engine::log_warn!("[rss] image preview failed: {error:#}");
+                            internal_error(message.to_owned())
+                        }
+                    })?;
+                Ok(serde_json::json!({
+                    "pngBase64": base64::engine::general_purpose::STANDARD.encode(png)
+                }))
+            }
             method::DAEMON_RSS_GET_ITEMS => {
                 let params = parse_params::<RssSourceIdParams>(params)?;
                 let items = self
@@ -854,6 +1207,34 @@ impl DaemonService {
             method::DAEMON_FS_LIST => {
                 let params = parse_optional_params::<FsListParams>(params)?;
                 self.list_directories(params.path).await.and_then(to_value)
+            }
+            method::DAEMON_FS_DEFAULT_FILE_EXISTS => {
+                let params = parse_params::<DefaultFileExistsParams>(params)?;
+                let name = params.file_name.as_str();
+                if name.contains(['/', '\\', ':', '\0'])
+                    || !matches!(
+                        std::path::Path::new(name).components().next(),
+                        Some(std::path::Component::Normal(_))
+                    )
+                {
+                    return to_value(false);
+                }
+                let dir = self.events.inspect(|snapshot| {
+                    crate::disk_free::stats_save_dir(
+                        snapshot
+                            .config
+                            .values
+                            .get("default_save_dir")
+                            .map(String::as_str),
+                    )
+                });
+                match tokio::fs::symlink_metadata(std::path::Path::new(&dir).join(name)).await {
+                    Ok(metadata) => to_value(metadata.is_file()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => to_value(false),
+                    Err(error) => Err(internal_error(format!(
+                        "check default download file: {error:#}"
+                    ))),
+                }
             }
             #[cfg(feature = "plugins")]
             method::DAEMON_PLUGIN_LIST => to_value(self.list_plugins().await?),
@@ -1034,6 +1415,28 @@ impl DaemonService {
             method::DAEMON_PLUGIN_UPDATE_SETTINGS => {
                 let params = parse_params::<PluginSettingsParams>(params)?;
                 let entries = params.entries.into_iter().collect::<Vec<_>>();
+                if params.lenient {
+                    // 云同步应用插件配置：逐键校验，合法键写入，被拒的键逐条返回。
+                    let rejected = self
+                        .plugin_manager()?
+                        .update_settings_lenient(&params.identity, &entries)
+                        .await
+                        // 被拒的单键已在结果里；到这里的是插件缺失 / 写库失败等整体错误，
+                        // 不能报 InvalidArgument（agent 会当作旧 daemon 整批拒收而不再重试）。
+                        .map_err(|error| internal_error(format!("{error:#}")))?;
+                    return to_value(fluxdown_protocol::daemon::PluginSettingsUpdateResultDto {
+                        ok: true,
+                        rejected: rejected
+                            .into_iter()
+                            .map(|(key, message)| {
+                                fluxdown_protocol::daemon::PluginSettingRejectionDto {
+                                    key,
+                                    message,
+                                }
+                            })
+                            .collect(),
+                    });
+                }
                 self.plugin_manager()?
                     .update_settings(&params.identity, &entries)
                     .await
@@ -1044,6 +1447,15 @@ impl DaemonService {
                         other => invalid_argument("entries", &other.to_string()),
                     })?;
                 Ok(json!({ "ok": true }))
+            }
+            #[cfg(feature = "plugins")]
+            method::DAEMON_PLUGIN_REMOVALS => {
+                let removals = self
+                    .plugin_manager()?
+                    .removals()
+                    .await
+                    .map_err(|error| internal_error(format!("{error:#}")))?;
+                to_value(fluxdown_protocol::daemon::PluginRemovalsDto { removals })
             }
             #[cfg(feature = "plugins")]
             method::DAEMON_PLUGIN_INSTALL => {
@@ -1057,7 +1469,7 @@ impl DaemonService {
                     .plugin_manager()?
                     .install_from_zip(bytes)
                     .await
-                    .map_err(|error| plugin_package_error("blobId", &error))?;
+                    .map_err(|error| plugin_package_error(Some("blobId"), &error))?;
                 self.blobs
                     .consume(&params.blob_id, BlobKind::Plugin)
                     .await
@@ -1075,7 +1487,7 @@ impl DaemonService {
                     .plugin_manager()?
                     .install_dev(std::path::Path::new(&request.dir_path))
                     .await
-                    .map_err(|error| plugin_package_error("dirPath", &error))?;
+                    .map_err(|error| plugin_package_error(Some("dirPath"), &error))?;
                 let missing_components = self.plugin_missing_components(&identity).await;
                 to_value(fluxdown_protocol::InstalledPlugin {
                     identity,
@@ -1086,7 +1498,7 @@ impl DaemonService {
             method::DAEMON_PLUGIN_RELOAD_DEV => {
                 let params = parse_params::<PluginIdentityParams>(params)?;
                 let result = self.plugin_manager()?.reload_dev(&params.identity).await;
-                result.map_err(|error| plugin_package_error("identity", &error))?;
+                result.map_err(|error| plugin_package_error(Some("identity"), &error))?;
                 let missing_components = self.plugin_missing_components(&params.identity).await;
                 to_value(fluxdown_protocol::InstalledPlugin {
                     identity: params.identity,
@@ -1146,6 +1558,55 @@ impl DaemonService {
                 })
             }
             #[cfg(feature = "plugins")]
+            method::DAEMON_PLUGIN_INSTALL_PRIVATE => {
+                let params = parse_params::<fluxdown_protocol::PluginInstallPrivateParams>(params)?;
+                if params.entry.channel.as_deref() != Some("private") {
+                    return Err(invalid_argument(
+                        "entry",
+                        "private plugin entry must declare channel \"private\"",
+                    ));
+                }
+                let bytes = self
+                    .blobs
+                    .read(&params.blob_id, BlobKind::Plugin)
+                    .await
+                    .map_err(|error| invalid_argument("blobId", &error.to_string()))?;
+                let entry = fluxdown_engine_protocol::market_entry_from_dto(params.entry);
+                let identity = fluxdown_engine::plugin::install_private_package(
+                    self.plugin_manager()?,
+                    bytes,
+                    &entry,
+                )
+                .await
+                .map_err(|error| market_error(&error))?;
+                self.blobs
+                    .consume(&params.blob_id, BlobKind::Plugin)
+                    .await
+                    .map_err(|error| internal_error(format!("{error:#}")))?;
+                let missing_components = self.plugin_missing_components(&identity).await;
+                to_value(fluxdown_protocol::InstalledPlugin {
+                    identity,
+                    missing_components,
+                })
+            }
+            #[cfg(feature = "plugins")]
+            method::DAEMON_PLUGIN_REVOKE_PRIVATE => {
+                let params = parse_params::<fluxdown_protocol::PluginRevokePrivateParams>(params)?;
+                let revoked: std::collections::HashSet<(String, String)> = params
+                    .revoked
+                    .into_iter()
+                    .map(|item| (item.plugin_id, item.version))
+                    .collect();
+                // 撤回结果由引擎经 `PluginsChanged` / `PluginAutoDisabled` 广播，这里无需再发。
+                let scope: Option<std::collections::HashSet<String>> =
+                    params.scope.map(|scope| scope.into_iter().collect());
+                self.plugin_manager()?
+                    .apply_private_revocations(&revoked, scope.as_ref())
+                    .await
+                    .map_err(|error| internal_error(format!("{error:#}")))?;
+                Ok(json!({ "ok": true }))
+            }
+            #[cfg(feature = "plugins")]
             method::DAEMON_PLUGIN_IGNORE_RETRY => {
                 let params = parse_params::<TaskIdParams>(params)?;
                 if self.task(&params.task_id).is_none() {
@@ -1188,7 +1649,7 @@ impl DaemonService {
             method::DAEMON_PLUGIN_SET_SITE_DEFAULT => {
                 let params = parse_params::<fluxdown_protocol::PluginSetSiteDefaultParams>(params)?;
                 self.plugin_manager()?
-                    .set_site_default(&params.site, params.identity.as_deref())
+                    .set_site_default(&params.site, params.identity.as_deref(), &params.candidates)
                     .await
                     .map_err(|error| match error {
                         fluxdown_engine::plugin::PluginError::InvalidSetting { key, message } => {
@@ -1205,6 +1666,7 @@ impl DaemonService {
             | method::DAEMON_PLUGIN_VIEW_EVENT
             | method::DAEMON_PLUGIN_VIEW_CLOSE
             | method::DAEMON_PLUGIN_VIEW_SNAPSHOT
+            | method::DAEMON_PLUGIN_VIEW_SET_LOCALE
             | method::DAEMON_PLUGIN_VIEW_KEEPALIVE
             | method::DAEMON_PLUGIN_COMMAND
             | method::DAEMON_PLUGIN_INVOKE
@@ -1214,6 +1676,7 @@ impl DaemonService {
             | method::DAEMON_PLUGIN_VIEW_EVENT
             | method::DAEMON_PLUGIN_VIEW_CLOSE
             | method::DAEMON_PLUGIN_VIEW_SNAPSHOT
+            | method::DAEMON_PLUGIN_VIEW_SET_LOCALE
             | method::DAEMON_PLUGIN_VIEW_KEEPALIVE
             | method::DAEMON_PLUGIN_COMMAND
             | method::DAEMON_PLUGIN_INVOKE
@@ -1231,6 +1694,7 @@ impl DaemonService {
             | method::DAEMON_PLUGIN_INSTALL_DEV
             | method::DAEMON_PLUGIN_RELOAD_DEV
             | method::DAEMON_PLUGIN_UNINSTALL
+            | method::DAEMON_PLUGIN_REMOVALS
             | method::DAEMON_PLUGIN_MARKET_LIST
             | method::DAEMON_PLUGIN_MARKET_INSTALL
             | method::DAEMON_PLUGIN_IGNORE_RETRY
@@ -1372,6 +1836,24 @@ impl DaemonService {
                     .map_err(|error| internal_error(format!("{error:#}")))?;
                 to_value(fluxdown_engine_protocol::egress_plan_to_dto(plan))
             }
+            method::DAEMON_NET_INTERFACES => {
+                to_value(fluxdown_engine_protocol::net_interfaces_to_dto(
+                    fluxdown_engine::net_iface::collect().await,
+                ))
+            }
+            method::DAEMON_NET_MEASURE_ROUTES => {
+                let params = parse_params::<fluxdown_protocol::NetMeasureParams>(params)?;
+                let request = fluxdown_engine_protocol::net_measure_request(params);
+                match self
+                    .actor
+                    .execute(ActorOperation::MeasureRoutes { request })
+                    .await
+                {
+                    Ok(ActorResult::NetMeasure(result)) => to_value(result),
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
             #[cfg(feature = "bt")]
             method::DAEMON_BT_GUARD_STATE
             | method::DAEMON_BT_GUARD_ENTRIES_LIST
@@ -1380,6 +1862,7 @@ impl DaemonService {
             | method::DAEMON_BT_GUARD_EVENTS_LIST
             | method::DAEMON_BT_GUARD_EXPORT
             | method::DAEMON_BT_GUARD_FILTER_SOURCES_REFRESH
+            | method::DAEMON_BT_GUARD_CLOUD_REFRESH
             | method::DAEMON_BT_GUARD_CLOUD_APPLY
             | method::DAEMON_BT_GUARD_EVIDENCE_DRAIN => {
                 self.bt_guard_call(is_local_agent, method_name, params)
@@ -1393,6 +1876,7 @@ impl DaemonService {
             | method::DAEMON_BT_GUARD_EVENTS_LIST
             | method::DAEMON_BT_GUARD_EXPORT
             | method::DAEMON_BT_GUARD_FILTER_SOURCES_REFRESH
+            | method::DAEMON_BT_GUARD_CLOUD_REFRESH
             | method::DAEMON_BT_GUARD_CLOUD_APPLY
             | method::DAEMON_BT_GUARD_EVIDENCE_DRAIN => Err(unsupported_error(
                 "daemon was built without BitTorrent support",
@@ -1415,6 +1899,41 @@ impl DaemonService {
                     .await
                 {
                     Ok(ActorResult::Ed2kRefresh(response)) => to_value(response),
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
+            method::DAEMON_ED2K_NODES_SUBSCRIPTION_REFRESH => {
+                match self.actor.execute(ActorOperation::RefreshEd2kNodes).await {
+                    Ok(ActorResult::Ed2kNodesRefresh(response)) => to_value(response),
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
+            method::DAEMON_ED2K_ID_CHECK => {
+                // 参数整体可省略（旧调用方 / 详情页）：等同 `auto`。
+                let params = match params {
+                    Some(Value::Null) | None => fluxdown_protocol::Ed2kIdCheckParams::default(),
+                    params => parse_params::<fluxdown_protocol::Ed2kIdCheckParams>(params)?,
+                };
+                match self
+                    .actor
+                    .execute(ActorOperation::Ed2kIdCheck { params })
+                    .await
+                {
+                    Ok(ActorResult::Ed2kNetwork(network)) => to_value(*network),
+                    Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+                    Err(error) => Err(actor_error(error)),
+                }
+            }
+            method::DAEMON_ED2K_KAD_BOOTSTRAP => {
+                let params = parse_params::<fluxdown_protocol::Ed2kKadBootstrapParams>(params)?;
+                match self
+                    .actor
+                    .execute(ActorOperation::Ed2kKadBootstrap { params })
+                    .await
+                {
+                    Ok(ActorResult::Ed2kKadBootstrap(result)) => to_value(*result),
                     Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
                     Err(error) => Err(actor_error(error)),
                 }
@@ -1606,18 +2125,41 @@ impl DaemonService {
     }
 
     /// `daemon.task.seedLocal`：现成 `.torrent`（有大小上限）从 daemon 主机读取，否则在 actor 之外
-    /// 为内容路径生成种子（哈希耗时与数据量成正比，故走慢方法通道），再交 actor 登记并开始做种。
+    /// 为内容路径生成种子（哈希耗时与数据量成正比，故走慢方法通道），按需写出 `.torrent`，
+    /// 再交 actor 登记并开始做种（`createOnly` 时只生成、不建任务）。
+    #[cfg(feature = "bt")]
     async fn seed_local(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
         let params = parse_params::<fluxdown_protocol::DaemonSeedLocalParams>(params)?;
         if params.path.trim().is_empty() {
             return Err(invalid_argument("path", "path is required"));
         }
-        #[cfg(feature = "bt")]
-        let torrent_bytes = match params
+        let torrent_path = params
             .torrent_path
             .as_deref()
-            .filter(|path| !path.is_empty())
-        {
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        let torrent_output = params.torrent_output.trim();
+        if params.create_only {
+            if torrent_output.is_empty() {
+                return Err(invalid_argument(
+                    "torrentOutput",
+                    "torrentOutput is required with createOnly",
+                ));
+            }
+            if torrent_path.is_some() {
+                return Err(invalid_argument(
+                    "createOnly",
+                    "createOnly generates a torrent; it cannot be combined with torrentPath",
+                ));
+            }
+        }
+        if !torrent_output.is_empty() && !std::path::Path::new(torrent_output).is_absolute() {
+            return Err(invalid_argument(
+                "torrentOutput",
+                "torrentOutput must be an absolute path",
+            ));
+        }
+        let (torrent_bytes, generated) = match torrent_path {
             Some(torrent_path) => {
                 let metadata = tokio::fs::metadata(torrent_path)
                     .await
@@ -1628,40 +2170,78 @@ impl DaemonService {
                         "torrentPath must be a .torrent file no larger than 32 MiB",
                     ));
                 }
-                tokio::fs::read(torrent_path)
+                let bytes = tokio::fs::read(torrent_path)
                     .await
-                    .map_err(|error| invalid_argument("torrentPath", &error.to_string()))?
+                    .map_err(|error| invalid_argument("torrentPath", &error.to_string()))?;
+                (bytes, false)
             }
-            None => fluxdown_engine::bt_local_seed::build_torrent(
-                std::path::Path::new(&params.path),
-                params
-                    .trackers
-                    .iter()
-                    .map(|tracker| tracker.trim().to_owned())
-                    .filter(|tracker| !tracker.is_empty())
-                    .collect(),
-            )
-            .await
-            .map_err(|error| match error {
-                fluxdown_engine::bt_local_seed::LocalSeedError::InvalidArgument(message) => {
-                    invalid_argument("path", &message)
-                }
-                fluxdown_engine::bt_local_seed::LocalSeedError::Operation(message) => {
-                    internal_error(message)
-                }
-                error @ fluxdown_engine::bt_local_seed::LocalSeedError::Duplicate { .. } => {
-                    internal_error(error.to_string())
-                }
-            })?,
+            None => {
+                let options = seed_local_build_options(&params)?;
+                let bytes = fluxdown_engine::bt_local_seed::build_torrent(
+                    std::path::Path::new(&params.path),
+                    &options,
+                )
+                .await
+                .map_err(|error| match error {
+                    fluxdown_engine::bt_local_seed::LocalSeedError::InvalidArgument(message) => {
+                        invalid_argument("path", &message)
+                    }
+                    fluxdown_engine::bt_local_seed::LocalSeedError::Operation(message) => {
+                        internal_error(message)
+                    }
+                    error @ fluxdown_engine::bt_local_seed::LocalSeedError::Duplicate { .. } => {
+                        internal_error(error.to_string())
+                    }
+                })?;
+                (bytes, true)
+            }
         };
-        #[cfg(not(feature = "bt"))]
-        let torrent_bytes = Vec::new();
+        if !torrent_output.is_empty() {
+            tokio::fs::write(torrent_output, &torrent_bytes)
+                .await
+                .map_err(|error| invalid_argument("torrentOutput", &error.to_string()))?;
+        }
+        if params.create_only {
+            return to_value(fluxdown_protocol::SeedLocalResultDto {
+                torrent_path: torrent_output.to_owned(),
+                ..Default::default()
+            });
+        }
+        let torrent_output = torrent_output.to_owned();
         match self
             .actor
             .execute(ActorOperation::SeedLocal {
                 path: params.path,
                 torrent_bytes,
-                unlimited: params.unlimited,
+                options: SeedLocalOptions {
+                    unlimited: params.unlimited,
+                    super_seeding: params.super_seeding,
+                    // 刚为这份数据生成的种子不必再算一遍（qBittorrent「制作 Torrent 后开始做种」同样
+                    // 跳过校验）；现成种子只在用户声明数据可信时跳过。
+                    skip_check: generated || params.skip_check,
+                },
+            })
+            .await
+        {
+            Ok(ActorResult::SeedLocal(mut result)) => {
+                result.torrent_path = torrent_output;
+                to_value(result)
+            }
+            Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+            Err(error) => Err(actor_error(error)),
+        }
+    }
+
+    /// 不带 BT 的构建：`daemon.task.seedLocal` 由 actor 统一回「不支持的协议」。
+    #[cfg(not(feature = "bt"))]
+    async fn seed_local(&self, params: Option<Value>) -> Result<Value, RpcErrorObject> {
+        let params = parse_params::<fluxdown_protocol::DaemonSeedLocalParams>(params)?;
+        match self
+            .actor
+            .execute(ActorOperation::SeedLocal {
+                path: params.path,
+                torrent_bytes: Vec::new(),
+                options: SeedLocalOptions::default(),
             })
             .await
         {
@@ -1877,13 +2457,9 @@ impl DaemonService {
     }
 
     async fn list_plugins(&self) -> Result<Vec<fluxdown_protocol::PluginDto>, RpcErrorObject> {
-        Ok(self
-            .plugin_manager()?
-            .list()
-            .await
-            .into_iter()
-            .map(fluxdown_engine_protocol::plugin_info_to_dto)
-            .collect())
+        Ok(fluxdown_engine_protocol::plugin_list_to_dtos(
+            self.plugin_manager()?.list().await,
+        ))
     }
 
     async fn publish_plugins(&self) -> Result<(), RpcErrorObject> {
@@ -2100,13 +2676,13 @@ fn component_name(component: fluxdown_protocol::ComponentKind) -> &'static str {
 impl DaemonService {
     async fn runtime_stats(&self) -> fluxdown_protocol::DaemonRuntimeStatsDto {
         let (save_dir, active_tasks, pending_tasks, stats) = self.events.inspect(|snapshot| {
-            let save_dir = snapshot
-                .config
-                .values
-                .get("default_save_dir")
-                .cloned()
-                .filter(|path| !path.trim().is_empty())
-                .unwrap_or_else(fluxdown_engine::user_dirs::download_dir_or_cwd);
+            let save_dir = crate::disk_free::stats_save_dir(
+                snapshot
+                    .config
+                    .values
+                    .get("default_save_dir")
+                    .map(String::as_str),
+            );
             let active = snapshot
                 .tasks
                 .iter()
@@ -2124,6 +2700,7 @@ impl DaemonService {
             pending_tasks: u32::try_from(pending_tasks).unwrap_or(u32::MAX),
             total_download_bps: stats.total_download_bps,
             retry_pending_tasks: stats.retry_pending_tasks,
+            local_work_count: stats.local_work_count,
             total_upload_bps: stats.total_upload_bps,
             disk_free_bytes: fluxdown_engine::disk_space::available_space_checked(
                 std::path::PathBuf::from(&save_dir),
@@ -2223,10 +2800,24 @@ struct FsListParams {
     #[serde(default)]
     path: String,
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DefaultFileExistsParams {
+    file_name: String,
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RssSourceIdParams {
     source_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RssImageParams {
+    source_id: String,
+    guid: String,
+    index: u8,
 }
 
 #[derive(Deserialize)]
@@ -2256,6 +2847,8 @@ struct PluginEnabledParams {
 struct PluginSettingsParams {
     identity: String,
     entries: HashMap<String, String>,
+    #[serde(default)]
+    lenient: bool,
 }
 
 #[cfg(feature = "plugins")]
@@ -2276,6 +2869,15 @@ struct TaskIdParams {
 struct IdParams {
     #[serde(alias = "taskId", alias = "queueId", alias = "groupId")]
     id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestartFileParams {
+    #[serde(alias = "taskId", alias = "queueId", alias = "groupId")]
+    id: String,
+    #[serde(default)]
+    recreate_if_present: bool,
 }
 
 #[derive(Deserialize)]
@@ -2508,6 +3110,7 @@ fn actor_error(error: ActorCallError) -> RpcErrorObject {
                     retryable: false,
                     field: None,
                     revision: Some(current),
+                    plugin_detail: None,
                     reason: None,
                 },
             )
@@ -2517,11 +3120,43 @@ fn actor_error(error: ActorCallError) -> RpcErrorObject {
             message,
             RpcErrorData::new(ApplicationErrorCode::Conflict, false),
         ),
+        ActorCallError::Operation(error @ ActorError::TaskFileClearPending) => {
+            RpcErrorObject::application(
+                error.to_string(),
+                RpcErrorData::new(ApplicationErrorCode::Conflict, false)
+                    .with_reason(fluxdown_protocol::ErrorReason::TaskFileClearPending),
+            )
+        }
+        ActorCallError::Operation(ActorError::BrowserRequestRequired) => {
+            RpcErrorObject::application(
+                fluxdown_engine::downloader::POST_ONLY_RESUME_MESSAGE,
+                RpcErrorData::new(ApplicationErrorCode::Conflict, false)
+                    .with_reason(fluxdown_protocol::ErrorReason::BrowserRequestRequired),
+            )
+        }
+        ActorCallError::Operation(error @ ActorError::TaskRestartTimeout) => {
+            RpcErrorObject::application(
+                error.to_string(),
+                RpcErrorData::new(ApplicationErrorCode::Conflict, false)
+                    .with_reason(fluxdown_protocol::ErrorReason::TaskRestartTimeout),
+            )
+        }
         ActorCallError::Operation(ActorError::TaskStateConflict(message)) => {
             RpcErrorObject::application(
                 message,
                 RpcErrorData::new(ApplicationErrorCode::Conflict, false)
                     .with_reason(fluxdown_protocol::ErrorReason::TaskStateConflict),
+            )
+        }
+        ActorCallError::Operation(ActorError::TaskFilesKept { in_use, message }) => {
+            let reason = if in_use {
+                fluxdown_protocol::ErrorReason::TaskFilesInUse
+            } else {
+                fluxdown_protocol::ErrorReason::TaskFilesNotDeleted
+            };
+            RpcErrorObject::application(
+                message,
+                RpcErrorData::new(ApplicationErrorCode::Internal, false).with_reason(reason),
             )
         }
     }
@@ -2546,6 +3181,7 @@ fn invalid_argument(field: &str, message: &str) -> RpcErrorObject {
             retryable: false,
             field: Some(field.to_owned()),
             revision: None,
+            plugin_detail: None,
             reason: None,
         },
     )
@@ -2575,15 +3211,16 @@ fn validate_queue_schedule(params: &QueueScheduleParams) -> Result<(), RpcErrorO
 /// 插件包 / 插件目录校验失败：记录完整原因，客户端按细分原因展示。
 #[cfg(feature = "plugins")]
 fn plugin_package_error(
-    field: &str,
+    field: Option<&str>,
     error: &fluxdown_engine::plugin::PluginError,
 ) -> RpcErrorObject {
-    let message = error.to_string();
-    fluxdown_engine::log_warn!("[plugin] 安装失败: {message}");
+    fluxdown_engine::log_warn!("[plugin] {error}");
     let mut data = RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false)
         .with_reason(fluxdown_protocol::ErrorReason::PluginPackageInvalid);
-    data.field = Some(field.to_owned());
-    RpcErrorObject::application(message, data)
+    data.field = field.map(str::to_owned);
+    data.plugin_detail = fluxdown_engine::plugin::PluginFailureDiagnostic::from_error(error)
+        .map(fluxdown_engine_protocol::plugin_failure_detail_to_dto);
+    RpcErrorObject::application("invalid plugin package", data)
 }
 
 /// 市场索引 / 插件下载失败：按失败性质给出错误码与细分原因，并记录完整原因。
@@ -2632,11 +3269,16 @@ fn market_error(error: &fluxdown_engine::plugin::MarketError) -> RpcErrorObject 
             false,
             ErrorReason::PluginPackageTooLarge,
         ),
-        MarketError::Plugin(_) => (
-            ApplicationErrorCode::InvalidArgument,
-            false,
-            ErrorReason::PluginPackageInvalid,
-        ),
+        MarketError::Plugin(error) => return plugin_package_error(None, error),
+        // 无细分原因：UI 正常路径不会走到（私有来源的插件不显示公开更新），退回「冲突」通用文案。
+        MarketError::PrivateSource(_) => {
+            let message = error.to_string();
+            fluxdown_engine::log_warn!("[plugin-market] {message}");
+            return RpcErrorObject::application(
+                message,
+                RpcErrorData::new(ApplicationErrorCode::Conflict, false),
+            );
+        }
     };
     let message = error.to_string();
     fluxdown_engine::log_warn!("[plugin-market] {message}");
@@ -2696,6 +3338,122 @@ mod tests {
         validate_queue_schedule, validate_queue_stop,
     };
 
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn plugin_failure_details_keep_diagnosis_without_paths_or_credentials() {
+        use fluxdown_engine::plugin::PluginError;
+        use fluxdown_protocol::{PluginFailureDetail as Detail, RpcErrorObject};
+
+        let missing = PluginError::LoadFailed("包内缺少文件 'dist/入口.js'".to_owned());
+        let response = super::plugin_package_error(Some("blobId"), &missing);
+        assert_eq!(
+            response.data.and_then(|data| data.plugin_detail),
+            Some(Detail::MissingFile {
+                path: "dist/入口.js".to_owned(),
+            })
+        );
+
+        let thrown = PluginError::CompileFailed(
+            "unlabeled-secret\n    at eval_script:1:23\n/private/user folder/test.js".to_owned(),
+        );
+        let response = super::plugin_package_error(Some("identity"), &thrown);
+        let wire = serde_json::to_value(&response).expect("serialize plugin error");
+        assert_eq!(
+            wire,
+            json!({
+                "code": fluxdown_protocol::APPLICATION_ERROR_CODE,
+                "message": "invalid plugin package",
+                "data": {
+                    "code": "invalidArgument",
+                    "retryable": false,
+                    "field": "identity",
+                    "reason": "pluginPackageInvalid",
+                    "pluginDetail": { "kind": "scriptCompileFailedAt", "line": 1, "column": 23 }
+                }
+            })
+        );
+        let decoded: RpcErrorObject =
+            serde_json::from_value(wire).expect("deserialize plugin error");
+        assert_eq!(decoded, response);
+
+        for path in [
+            "/private/user folder/test.js",
+            r"C:\Users\test.js",
+            r"\\nas\share\test.js",
+        ] {
+            let failed = PluginError::LoadFailed(format!("包内缺少文件 '{path}'"));
+            let response = super::plugin_package_error(Some("identity"), &failed);
+            assert_eq!(
+                response.data.and_then(|data| data.plugin_detail),
+                Some(Detail::LoadFailed)
+            );
+        }
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn manifest_validation_reports_categories_without_echoing_input() {
+        use fluxdown_engine::plugin::{MarketError, PluginError, PluginManifest};
+        use fluxdown_protocol::PluginFailureDetail as Detail;
+
+        let cases = [
+            ("{", Detail::ManifestJsonInvalid),
+            (r#"{"private-field": 1}"#, Detail::ManifestUnknownField),
+            (
+                r#"{"identity":"private-value","name":"Test","version":"1.0.0"}"#,
+                Detail::ManifestIdentityInvalid,
+            ),
+            (
+                r#"{"identity":"test@example","name":"Test","version":"private-value"}"#,
+                Detail::ManifestVersionInvalid,
+            ),
+            (
+                r#"{"identity":"test@example","name":"Test","version":"1.0.0","permissions":["private-value"]}"#,
+                Detail::ManifestUnknownPermission,
+            ),
+            (
+                r#"{"identity":"test@example","name":"Test","version":"1.0.0","auth":{"entry":"auth.js"}}"#,
+                Detail::ManifestAuthPermissionMissing,
+            ),
+        ];
+        for (input, expected) in cases {
+            let error = PluginManifest::parse(input.as_bytes())
+                .and_then(|manifest| manifest.validate())
+                .expect_err("invalid manifest");
+            let response = super::market_error(&MarketError::Plugin(error));
+            assert_eq!(response.message, "invalid plugin package");
+            let data = response.data.expect("application error data");
+            assert_eq!(data.field, None);
+            assert_eq!(data.plugin_detail, Some(expected));
+        }
+
+        let error = PluginError::ManifestInvalid("zip 打开失败: /private/package.zip".to_owned());
+        let response = super::plugin_package_error(Some("blobId"), &error);
+        assert_eq!(response.message, "invalid plugin package");
+        assert_eq!(response.data.and_then(|data| data.plugin_detail), None);
+
+        for (error, expected) in [
+            (
+                PluginError::ManifestInvalid(
+                    "读取 manifest 失败: /private/manifest.json".to_owned(),
+                ),
+                Some(Detail::ManifestUnreadable),
+            ),
+            (
+                PluginError::NotDevPlugin("private-identity".to_owned()),
+                Some(Detail::NotDevPlugin),
+            ),
+            (
+                PluginError::Runtime("private-runtime-error".to_owned()),
+                None,
+            ),
+        ] {
+            let response = super::plugin_package_error(Some("identity"), &error);
+            assert_eq!(response.message, "invalid plugin package");
+            assert_eq!(response.data.and_then(|data| data.plugin_detail), expected);
+        }
+    }
+
     fn schedule(queue_id: &str, enabled: bool, start: &str, stop: &str) -> QueueScheduleParams {
         QueueScheduleParams {
             queue_id: queue_id.to_owned(),
@@ -2735,6 +3493,31 @@ mod tests {
         assert!(validate_queue_schedule(&schedule("main", false, "", "")).is_ok());
         assert!(validate_queue_stop("later").is_ok());
         assert!(validate_queue_schedule(&schedule("later", true, "08:00", "23:00")).is_ok());
+    }
+
+    /// 删除被拒（任务已保留）：按是否被占用给出不同 reason，message 保留系统原因。
+    #[test]
+    fn kept_task_deletion_maps_to_file_reasons() {
+        let reason = |in_use: bool| {
+            let error = super::actor_error(super::ActorCallError::Operation(
+                super::ActorError::TaskFilesKept {
+                    in_use,
+                    message: "task kept: os error 32".to_owned(),
+                },
+            ));
+            assert_eq!(error.message, "task kept: os error 32");
+            let data = error.data.expect("application error data");
+            assert!(!data.retryable);
+            data.reason
+        };
+        assert_eq!(
+            reason(true),
+            Some(fluxdown_protocol::ErrorReason::TaskFilesInUse)
+        );
+        assert_eq!(
+            reason(false),
+            Some(fluxdown_protocol::ErrorReason::TaskFilesNotDeleted)
+        );
     }
 
     fn create_many(edit: impl FnOnce(&mut Value)) -> DaemonCreateTasksParams {
@@ -2841,6 +3624,102 @@ mod tests {
         );
         assert!(match_site_auth(store, "magnet:?xt=urn:btih:abc").is_none());
         assert!(match_site_auth("not json", "https://example.com/a.bin").is_none());
+    }
+
+    #[tokio::test]
+    async fn aria2_options_preview_is_read_only_and_preserves_omitted_settings() {
+        use fluxdown_protocol::{DaemonConfigSnapshot, DaemonSnapshot, method};
+
+        let dir = std::env::temp_dir().join(format!("fluxdown_aria2_{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .expect("create directory");
+        let db = fluxdown_engine::db::Db::open(&dir)
+            .await
+            .expect("open database");
+        db.init_default_config("/tmp").await.expect("seed config");
+        let config = DaemonConfigSnapshot {
+            revision: 7,
+            values: std::collections::BTreeMap::from([
+                ("default_segments".into(), "12".into()),
+                ("global_user_agent".into(), "custom-agent".into()),
+            ]),
+        };
+        let events = crate::event_hub::DaemonEventHub::new(
+            DaemonSnapshot {
+                config: config.clone(),
+                ..Default::default()
+            },
+            32,
+        );
+        let selections = crate::selection::DaemonSelection::new(events.clone());
+        let blobs = std::sync::Arc::new(
+            crate::blob_store::BlobStore::open(dir.join("blobs"))
+                .await
+                .expect("open blobs"),
+        );
+        let service = DaemonService::new(
+            crate::service_hello("aria2-test", Vec::new()),
+            events.clone(),
+            selections,
+            blobs,
+            crate::actor::DaemonActorHandle::disconnected(),
+            db,
+            dir.clone(),
+            #[cfg(feature = "plugins")]
+            None,
+        );
+        let exported = service
+            .call_inner(
+                "aria2-test",
+                true,
+                method::DAEMON_CONFIG_ARIA2_OPTIONS,
+                Some(json!({})),
+            )
+            .await
+            .expect("export");
+        assert!(exported["text"].as_str().unwrap().contains("split=12"));
+        assert_eq!(exported["revision"], 7);
+        let preview = service
+            .call_inner(
+                "aria2-test",
+                true,
+                method::DAEMON_CONFIG_ARIA2_OPTIONS,
+                Some(json!({"text": "max-overall-download-limit=2M"})),
+            )
+            .await
+            .expect("preview");
+        assert_eq!(preview["values"], json!({"speed_limit_bytes": "2097152"}));
+        assert!(
+            preview["text"]
+                .as_str()
+                .unwrap()
+                .contains("user-agent=custom-agent")
+        );
+        assert_eq!(events.inspect(|snapshot| snapshot.config.clone()), config);
+        let error = service
+            .call_inner(
+                "aria2-test",
+                true,
+                method::DAEMON_CONFIG_ARIA2_OPTIONS,
+                Some(json!({"text": "split=8\nrpc-secret=secret"})),
+            )
+            .await
+            .expect("validation diagnostics cross the gateway as result data");
+        assert!(
+            error["error"].as_str().unwrap().contains("line 2:"),
+            "{error}"
+        );
+        assert_eq!(
+            error["values"],
+            json!({}),
+            "invalid draft must not yield a partial patch"
+        );
+        assert_eq!(events.inspect(|snapshot| snapshot.config.clone()), config);
+        drop(service);
+        tokio::fs::remove_dir_all(dir)
+            .await
+            .expect("remove directory");
     }
 
     #[tokio::test]
@@ -2980,6 +3859,23 @@ mod tests {
             None,
         );
 
+        tokio::fs::write(dir.join("retained.zip"), b"")
+            .await
+            .expect("create retained file without a task record");
+        let mut existence_results = Vec::new();
+        for name in ["retained.zip", "missing.zip", "blobs", "./retained.zip"] {
+            existence_results.push(
+                service
+                    .call_inner(
+                        "dispatch-test",
+                        true,
+                        fluxdown_protocol::method::DAEMON_FS_DEFAULT_FILE_EXISTS,
+                        Some(json!({ "fileName": name })),
+                    )
+                    .await,
+            );
+        }
+
         for method_name in fluxdown_protocol::method::ALL_METHODS
             .iter()
             .copied()
@@ -3010,6 +3906,14 @@ mod tests {
         if let Err(error) = tokio::fs::remove_dir_all(dir).await {
             eprintln!("daemon dispatch test directory removal failed: {error}");
         }
+        let existence_results = existence_results
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("default file existence checks");
+        assert_eq!(
+            existence_results,
+            [json!(true), json!(false), json!(false), json!(false)]
+        );
     }
 
     fn optional_feature_method(method_name: &str) -> bool {
@@ -3026,7 +3930,6 @@ mod plugin_consent_audit_tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use fluxdown_engine::events::{EngineEvent, EventSink};
     use fluxdown_engine::plugin::PluginManager;
     use fluxdown_engine::plugin::quickjs::QuickJsScriptRuntime;
     use fluxdown_engine::plugin::runtime::{
@@ -3036,6 +3939,7 @@ mod plugin_consent_audit_tests {
     use serde_json::{Value, json};
 
     use super::DaemonService;
+    use crate::event_hub::{DaemonEngineEventSink, DaemonEventHub};
 
     const ID: &str = "acme@demo";
 
@@ -3063,12 +3967,6 @@ mod plugin_consent_audit_tests {
         }
         fn log(&self, _plugin_id: &str, _level: PluginLogLevel, _message: &str) {}
         fn request_retry(&self, _plugin_id: &str, _task_id: &str, _delay_ms: u64) {}
-    }
-
-    struct NullSink;
-
-    impl EventSink for NullSink {
-        fn emit(&self, _event: EngineEvent) {}
     }
 
     struct Fixture {
@@ -3108,15 +4006,15 @@ mod plugin_consent_audit_tests {
         let db = fluxdown_engine::db::Db::connect("sqlite::memory:")
             .await
             .unwrap();
+        let events = DaemonEventHub::new(Default::default(), 32);
         let manager = Arc::new(PluginManager::new(
             Arc::new(QuickJsScriptRuntime::new(1).unwrap()),
             Arc::new(NullBridge),
             db.clone(),
             root.clone(),
             "1.0.0".to_owned(),
-            Arc::new(NullSink),
+            Arc::new(DaemonEngineEventSink(events.clone())),
         ));
-        let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
         let selections = crate::selection::DaemonSelection::new(events.clone());
         let blobs = Arc::new(
             crate::blob_store::BlobStore::open(base.join("blobs"))
@@ -3150,6 +4048,358 @@ mod plugin_consent_audit_tests {
         f.service
             .call_inner("plugin-test", true, method, Some(params))
             .await
+    }
+
+    fn assert_plugin_diagnostic(error: fluxdown_protocol::RpcErrorObject, detail: Value) {
+        let wire = serde_json::to_value(error).unwrap();
+        assert_eq!(wire["message"], "invalid plugin package");
+        assert_eq!(wire["data"]["reason"], "pluginPackageInvalid");
+        assert_eq!(wire["data"]["pluginDetail"], detail);
+        assert!(!wire.to_string().contains("private-fixture-value"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plugin_dev_rpc_reports_underlying_load_failure() {
+        use fluxdown_protocol::method;
+
+        let f = fixture().await;
+        let src = f.base.join("src");
+        let path = src.join("manifest.json");
+        write_plugin(&src, &[]);
+        let manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut missing = manifest.clone();
+        missing["main"] = json!({"entry": "dist/main.js"});
+        std::fs::write(&path, missing.to_string()).unwrap();
+        let missing_detail = json!({"kind": "missingFile", "path": "dist/main.js"});
+        let params = json!({"dirPath": src});
+        let error = call(&f, method::DAEMON_PLUGIN_INSTALL_DEV, params.clone())
+            .await
+            .unwrap_err();
+        assert_plugin_diagnostic(error, missing_detail.clone());
+
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        call(&f, method::DAEMON_PLUGIN_INSTALL_DEV, params)
+            .await
+            .unwrap();
+
+        let mut invalid_identity = manifest.clone();
+        invalid_identity["identity"] = json!("private-fixture-value");
+        let mut invalid_version = manifest.clone();
+        invalid_version["version"] = json!("private-fixture-value");
+        let mut unknown_permission = manifest;
+        unknown_permission["permissions"] = json!(["private-fixture-value"]);
+        let reload = || {
+            call(
+                &f,
+                method::DAEMON_PLUGIN_RELOAD_DEV,
+                json!({"identity": ID}),
+            )
+        };
+        for (contents, detail) in [
+            (invalid_identity, json!({"kind": "manifestIdentityInvalid"})),
+            (invalid_version, json!({"kind": "manifestVersionInvalid"})),
+            (
+                unknown_permission,
+                json!({"kind": "manifestUnknownPermission"}),
+            ),
+            (missing, missing_detail),
+        ] {
+            std::fs::write(&path, contents.to_string()).unwrap();
+            let error = reload().await.unwrap_err();
+            assert_plugin_diagnostic(error, detail);
+            assert_eq!(plugin(&f).await["loadStatus"], "Failed");
+        }
+        std::fs::remove_file(path).unwrap();
+        let error = reload().await.unwrap_err();
+        assert_plugin_diagnostic(error, json!({"kind": "manifestUnreadable"}));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dev_reload_and_list_redact_the_same_manifest_error() {
+        use fluxdown_protocol::method;
+
+        let f = fixture().await;
+        let src = f.base.join("dev");
+        write_plugin(&src, &[]);
+        call(
+            &f,
+            method::DAEMON_PLUGIN_INSTALL_DEV,
+            json!({"dirPath": src}),
+        )
+        .await
+        .unwrap();
+
+        let path = src.join("manifest.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["private-fixture-value"] = json!(true);
+        std::fs::write(path, manifest.to_string()).unwrap();
+
+        let error = call(
+            &f,
+            method::DAEMON_PLUGIN_RELOAD_DEV,
+            json!({"identity": ID}),
+        )
+        .await
+        .unwrap_err();
+        let detail = json!({"kind": "manifestUnknownField"});
+        assert_plugin_diagnostic(error, detail.clone());
+
+        let list = call(&f, method::DAEMON_PLUGIN_LIST, json!({}))
+            .await
+            .unwrap();
+        let failed = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["identity"] == ID)
+            .unwrap();
+        assert_eq!(failed["loadStatus"], "Failed");
+        assert_eq!(failed["loadDetail"], detail);
+        assert!(
+            failed["loadError"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
+        assert!(!list.to_string().contains("private-fixture-value"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plugin_zip_rpc_reports_underlying_load_failure_and_rolls_back() {
+        use std::io::{Cursor, Write};
+
+        use fluxdown_protocol::method;
+        use zip::write::SimpleFileOptions;
+
+        use crate::blob_store::BlobKind;
+
+        let f = fixture().await;
+        let cases = [
+            (
+                json!({
+                    "identity": ID, "name": "Demo", "version": "1.0.0",
+                    "resolvers": [{"entry": "resolve.js", "match": {"urls": ["https://example.invalid/*"]}}],
+                }),
+                None,
+                json!({"kind": "missingFile", "path": "resolve.js"}),
+            ),
+            (
+                json!({
+                    "identity": ID, "name": "Demo", "version": "1.0.0",
+                    "permissions": ["archive"], "contributes": {"archive": "archive.js"},
+                }),
+                Some(("archive.js", "const private-fixture-value = ;")),
+                json!({"kind": "scriptCompileFailedAt", "line": 1}),
+            ),
+            (
+                json!({
+                    "identity": ID, "name": "Demo", "version": "1.0.0",
+                    "resolvers": [{"entry": "resolve.js", "match": {"urls": ["https://example.invalid/*"]}}],
+                }),
+                Some(("resolve.js", "const private-fixture-value = ;")),
+                json!({"kind": "scriptCompileFailedAt", "line": 1}),
+            ),
+        ];
+        for dev in [false, true] {
+            if dev {
+                write_plugin(&f.root.join(ID), &[]);
+                std::fs::write(f.root.join(ID).join("previous.txt"), b"old package").unwrap();
+                let src = f.base.join("dev");
+                write_plugin(&src, &[]);
+                call(
+                    &f,
+                    method::DAEMON_PLUGIN_INSTALL_DEV,
+                    json!({"dirPath": src}),
+                )
+                .await
+                .unwrap();
+            }
+            for (manifest, script, detail) in &cases {
+                let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+                zip.start_file("manifest.json", SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(manifest.to_string().as_bytes()).unwrap();
+                if let Some((entry, source)) = script {
+                    zip.start_file(*entry, SimpleFileOptions::default())
+                        .unwrap();
+                    zip.write_all(source.as_bytes()).unwrap();
+                }
+                let bytes = zip.finish().unwrap().into_inner();
+                let id = f.service.blobs.put(BlobKind::Plugin, &bytes).await.unwrap();
+                let error = call(&f, method::DAEMON_PLUGIN_INSTALL, json!({"blobId": id}))
+                    .await
+                    .unwrap_err();
+                let mut detail = detail.clone();
+                if script.is_some() {
+                    let wire = serde_json::to_value(&error).unwrap();
+                    let column = wire["data"]["pluginDetail"]["column"].as_u64().unwrap();
+                    assert!(column > 0);
+                    detail["column"] = json!(column);
+                }
+                assert_plugin_diagnostic(error, detail);
+                if dev {
+                    assert_eq!(
+                        std::fs::read(f.root.join(ID).join("previous.txt")).unwrap(),
+                        b"old package"
+                    );
+                    let remaining = plugin(&f).await;
+                    assert_eq!(remaining["devMode"], true);
+                    assert_eq!(remaining["loadStatus"], "Loaded");
+                } else {
+                    assert!(!f.root.join(ID).exists());
+                    let remaining = call(&f, method::DAEMON_PLUGIN_LIST, json!({}))
+                        .await
+                        .unwrap();
+                    assert_eq!(remaining, json!([]));
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plugin_conflicts_follow_install_and_enable_state_in_events_and_list() {
+        use fluxdown_protocol::{DaemonEvent, ServiceEvent, method};
+
+        const BROAD: &str = "broad@test";
+        const SCOPED: &str = "scoped@test";
+        // Host stars stay in the host: the broad pattern must also span the path.
+        const BROAD_PATTERN: &str = "https://*/*/download";
+        const SCOPED_PATTERN: &str = "https://x.test/*/download";
+        const UPDATED_PATTERN: &str = "https://x.test/new/*/download";
+
+        let f = fixture().await;
+        f.manager.load_all().await;
+        let install = |identity: &str, version: &str, pattern: &str, permissions: &[&str]| {
+            let src = f.base.join(identity).join(version);
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(
+                src.join("manifest.json"),
+                json!({
+                    "identity": identity, "name": identity, "version": version,
+                    "permissions": permissions,
+                    "resolvers": [{
+                        "entry": "resolve.js",
+                        "match": { "urls": [pattern] }
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                src.join("resolve.js"),
+                "globalThis.resolve = async () => ({ url: 'https://x.test/file' });",
+            )
+            .unwrap();
+            json!({ "dirPath": src })
+        };
+        call(
+            &f,
+            method::DAEMON_PLUGIN_INSTALL_DEV,
+            install(BROAD, "1.0.0", BROAD_PATTERN, &[]),
+        )
+        .await
+        .unwrap();
+
+        for (action, params, version, reason, pending, warning_pattern) in [
+            (
+                method::DAEMON_PLUGIN_INSTALL_DEV,
+                install(SCOPED, "1.0.0", SCOPED_PATTERN, &["tasks"]),
+                "1.0.0",
+                "ConsentRequired",
+                json!(["tasks"]),
+                Some(SCOPED_PATTERN),
+            ),
+            (
+                method::DAEMON_PLUGIN_CONSENT,
+                json!({ "identity": SCOPED, "permissions": ["tasks"], "networkHosts": [] }),
+                "1.0.0",
+                "None",
+                json!([]),
+                Some(SCOPED_PATTERN),
+            ),
+            (
+                method::DAEMON_PLUGIN_SET_ENABLED,
+                json!({ "identity": SCOPED, "enabled": false }),
+                "1.0.0",
+                "Manual",
+                json!([]),
+                None,
+            ),
+            (
+                method::DAEMON_PLUGIN_INSTALL_DEV,
+                install(SCOPED, "2.0.0", UPDATED_PATTERN, &["tasks", "ytdlp"]),
+                "2.0.0",
+                "Manual",
+                json!(["ytdlp"]),
+                None,
+            ),
+            (
+                method::DAEMON_PLUGIN_SET_ENABLED,
+                json!({ "identity": SCOPED, "enabled": false }),
+                "2.0.0",
+                "Manual",
+                json!(["ytdlp"]),
+                None,
+            ),
+            (
+                method::DAEMON_PLUGIN_CONSENT,
+                json!({ "identity": SCOPED, "permissions": ["tasks", "ytdlp"], "networkHosts": [] }),
+                "2.0.0",
+                "Manual",
+                json!([]),
+                None,
+            ),
+            (
+                method::DAEMON_PLUGIN_SET_ENABLED,
+                json!({ "identity": SCOPED, "enabled": true }),
+                "2.0.0",
+                "None",
+                json!([]),
+                Some(UPDATED_PATTERN),
+            ),
+        ] {
+            let mut events = f.service.events.subscribe();
+            call(&f, action, params).await.unwrap();
+            let event_plugins = loop {
+                let frame = events
+                    .try_recv()
+                    .expect("plugin change event after mutation");
+                if let ServiceEvent::Daemon(DaemonEvent::PluginsChanged(plugins)) = &frame.event {
+                    break serde_json::to_value(plugins).unwrap();
+                }
+            };
+            let list = call(&f, method::DAEMON_PLUGIN_LIST, json!({}))
+                .await
+                .unwrap();
+            assert_eq!(event_plugins, list);
+            assert_eq!(list[0]["identity"], BROAD);
+            assert_eq!(list[0]["enabled"], true);
+            assert_eq!(list[1]["identity"], SCOPED);
+            assert_eq!(list[1]["version"], version);
+            assert_eq!(list[1]["disabledReason"], reason);
+            assert_eq!(list[1]["enabled"], reason == "None");
+            assert_eq!(list[1]["consentPending"], pending);
+            let route = f
+                .manager
+                .route_resolver("https://x.test/new/item/download")
+                .await
+                .expect("broad plugin always matches");
+            assert_eq!(route.identity, BROAD);
+            assert_eq!(route.choice_pending, reason == "None");
+            if let Some(pattern) = warning_pattern {
+                assert_eq!(
+                    list[0]["resolverUrlConflicts"],
+                    json!([{
+                        "pattern": BROAD_PATTERN,
+                        "otherIdentity": SCOPED,
+                        "otherPattern": pattern,
+                        "site": "x.test",
+                    }])
+                );
+            } else {
+                assert!(list[0].get("resolverUrlConflicts").is_none());
+            }
+            assert!(list[1].get("resolverUrlConflicts").is_none());
+        }
     }
 
     async fn plugin(f: &Fixture) -> Value {

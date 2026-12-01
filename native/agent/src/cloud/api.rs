@@ -39,6 +39,11 @@ impl CloudApi {
         }
     }
 
+    /// 更新包下载附带的会员访问令牌（见 [`super::CloudClient::member_download_token`]）。
+    pub(crate) async fn member_download_token(&self) -> Option<String> {
+        self.client.member_download_token().await
+    }
+
     pub async fn profile(&self) -> Result<Value, CloudError> {
         self.authed(Method::GET, "/api/v1/me", None::<&Value>).await
     }
@@ -114,6 +119,12 @@ impl CloudApi {
             Some(body),
         )
         .await
+    }
+
+    /// `POST /tasks/commands`：同一动作批量作用于至多 200 条记录（旧版云端 404 / 405）。
+    pub async fn command_remote_many<P: Serialize>(&self, body: &P) -> Result<Value, CloudError> {
+        self.authed(Method::POST, "/api/v1/tasks/commands", Some(body))
+            .await
     }
 
     pub async fn report_remote_status<P: Serialize>(
@@ -221,6 +232,96 @@ impl CloudApi {
             .await
     }
 
+    /// `GET /private-plugins`（账号鉴权）：当前账号被授权的私有插件目录与撤回清单。
+    pub(crate) async fn private_plugins(&self) -> Result<PrivateCatalogBody, CloudError> {
+        self.client
+            .authenticated_epoch::<Value, _>(
+                Method::GET,
+                "/api/v1/private-plugins",
+                None,
+                self.request_epoch(),
+            )
+            .await
+    }
+
+    /// `POST /private-plugins/{pluginId}/download`（账号鉴权）：为某个授权版本换一张单次下载票据。
+    /// 无授权 / 版本不存在统一 404。
+    pub(crate) async fn private_plugin_ticket(
+        &self,
+        plugin_id: &str,
+        version: &str,
+    ) -> Result<PrivateDownloadTicket, CloudError> {
+        self.client
+            .authenticated_epoch(
+                Method::POST,
+                &format!("/api/v1/private-plugins/{}/download", encode(plugin_id)),
+                Some(&serde_json::json!({ "version": version })),
+                self.request_epoch(),
+            )
+            .await
+    }
+
+    /// `GET /themes`（公开）：主题市场已上架主题。
+    pub async fn cloud_themes(&self) -> Result<fluxdown_protocol::CloudThemeListDto, CloudError> {
+        self.client
+            .public::<Value, _>(Method::GET, "/api/v1/themes", None)
+            .await
+    }
+
+    /// `GET /themes/{id}`（公开）：已上架主题与其原文；未上架统一 404。
+    pub async fn cloud_theme(
+        &self,
+        theme_id: &str,
+    ) -> Result<fluxdown_protocol::CloudThemeContentDto, CloudError> {
+        self.client
+            .public::<Value, _>(
+                Method::GET,
+                &format!("/api/v1/themes/{}", encode(theme_id)),
+                None,
+            )
+            .await
+    }
+
+    /// `POST /themes`（账号鉴权）：分享主题文件，进入待审。
+    pub async fn share_cloud_theme(
+        &self,
+        request: &fluxdown_protocol::CloudThemeShareParams,
+    ) -> Result<fluxdown_protocol::CloudThemeSubmissionDto, CloudError> {
+        let body: ThemeSubmissionBody = self
+            .client
+            .authenticated_epoch(
+                Method::POST,
+                "/api/v1/themes",
+                Some(request),
+                self.request_epoch(),
+            )
+            .await?;
+        Ok(body.submission)
+    }
+
+    /// `GET /themes/mine`（账号鉴权）：本人的分享。未登录不发请求；已登录时请求失败（含 401）
+    /// 按错误返回，不静默降级。
+    pub async fn cloud_theme_mine(
+        &self,
+    ) -> Result<fluxdown_protocol::CloudThemeMineDto, CloudError> {
+        if self.client.current_user_id().await.is_none() {
+            return Ok(fluxdown_protocol::CloudThemeMineDto::default());
+        }
+        let body: ThemeMineBody = self
+            .client
+            .authenticated_epoch::<Value, _>(
+                Method::GET,
+                "/api/v1/themes/mine",
+                None,
+                self.request_epoch(),
+            )
+            .await?;
+        Ok(fluxdown_protocol::CloudThemeMineDto {
+            signed_in: true,
+            submissions: body.submissions,
+        })
+    }
+
     pub async fn create_order<P: Serialize>(&self, body: &P) -> Result<Value, CloudError> {
         self.authed(Method::POST, "/api/v1/orders", Some(body))
             .await
@@ -295,12 +396,68 @@ impl CloudApi {
         .await
     }
 
+    /// AI 助手端点（`/api/v1/ai{suffix}`，账号鉴权）的 JSON 调用；204 / 空正文解码为 JSON null。
+    pub(crate) async fn ai_call<P: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        suffix: &str,
+        body: Option<&P>,
+    ) -> Result<R, CloudError> {
+        self.authed_as(method, &format!("/api/v1/ai{suffix}"), body)
+            .await
+    }
+
+    /// `GET /api/v1/ai/status`（免鉴权）：未登录时的 AI 助手入口可见性。
+    pub(crate) async fn ai_status<R: serde::de::DeserializeOwned>(&self) -> Result<R, CloudError> {
+        self.client
+            .public(Method::GET, "/api/v1/ai/status", None::<&Value>)
+            .await
+    }
+
+    /// `POST /api/v1/ai{suffix}`：提问这类「POST 即返回 SSE」的端点；调用方负责读取响应流。
+    pub(crate) async fn ai_stream<P: Serialize + ?Sized>(
+        &self,
+        suffix: &str,
+        body: &P,
+    ) -> Result<reqwest::Response, CloudError> {
+        self.client
+            .authenticated_stream_request_epoch(
+                Method::POST,
+                &format!("/api/v1/ai{suffix}"),
+                Some(body),
+                self.request_epoch(),
+            )
+            .await
+    }
+
+    /// `GET /api/v1/ai{suffix}`：提问执行的事件续读（SSE）与提问附图（二进制）这类 GET 流式响应；
+    /// 调用方负责读取响应体。
+    pub(crate) async fn ai_get_stream(
+        &self,
+        suffix: &str,
+    ) -> Result<reqwest::Response, CloudError> {
+        self.client
+            .authenticated_stream_epoch(&format!("/api/v1/ai{suffix}"), self.request_epoch())
+            .await
+    }
+
+    /// 本机 `(device_id, platform)`（建 AI 会话时随客户端信息上报）。
+    pub(crate) async fn ai_device(&self) -> (String, String) {
+        let (device_id, _name, platform) = self.client.device_identity().await;
+        (device_id, platform)
+    }
+
     pub async fn is_authenticated(&self) -> bool {
         self.client.is_authenticated().await
     }
 
     pub(crate) fn session_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.client.session_changes()
+    }
+
+    /// 账号资料重新读取或经令牌轮换变化的代次（见 [`super::CloudClient::profile_refreshes`]）。
+    pub(crate) fn profile_refreshes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.client.profile_refreshes()
     }
 
     pub async fn sync_events(&self, device_id: &str) -> Result<reqwest::Response, CloudError> {
@@ -329,8 +486,10 @@ impl CloudApi {
             .await
     }
 
+    /// `GET /cdn/config`：公开端点（未登录也能拿到 hints base 与 resolver 清单）。
     pub async fn cdn_config(&self) -> Result<Value, CloudError> {
-        self.authed(Method::GET, "/api/v1/cdn/config", None::<&Value>)
+        self.client
+            .public(Method::GET, "/api/v1/cdn/config", None::<&Value>)
             .await
     }
 
@@ -541,6 +700,15 @@ impl CloudApi {
         self.client.persist_profile(epoch, profile).await
     }
 
+    /// 重读 `GET /me` 并写回钉在 `epoch` 上的会话（套餐 / 权益变化时投影 `SessionChanged`）。
+    pub(crate) async fn refresh_profile(
+        &self,
+        epoch: super::client::RequestEpoch,
+    ) -> Result<(), CloudError> {
+        let value = self.at_epoch(epoch).profile().await?;
+        self.persist_profile(epoch, value).await.map(|_| ())
+    }
+
     pub async fn clear_session(&self) -> Result<(), CloudError> {
         self.client.clear_session().await
     }
@@ -608,6 +776,53 @@ impl CloudApi {
     }
 }
 
+/// `GET /private-plugins` 响应（`revision` 等未使用字段忽略）。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrivateCatalogBody {
+    #[serde(default)]
+    pub entries: Vec<fluxdown_protocol::MarketEntryDto>,
+    #[serde(default)]
+    pub revoked: Vec<PrivateRevokedBody>,
+    /// 该账号存在授权行（含过期、软撤销）的全部 pluginId。字段缺失（旧版云端）= `None`，
+    /// 与「存在但为空」的 `Some([])` 不同：`None` 时客户端不得解封任何撤回。
+    #[serde(default)]
+    pub scope: Option<Vec<String>>,
+}
+
+/// 撤回清单项：用户授权范围内被标记的版本。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrivateRevokedBody {
+    pub plugin_id: String,
+    pub version: String,
+    #[serde(default)]
+    pub yanked: String,
+}
+
+/// `POST /private-plugins/{pluginId}/download` 响应。票据本身只存在于 `url` 里，是单次凭据：
+/// 不实现 `Debug`，不进入日志。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrivateDownloadTicket {
+    /// 相对 API 根的路径：`/api/v1/private-plugins/packages/{ticket}`。
+    pub url: String,
+    pub content_hash: String,
+    pub bytes: u64,
+}
+
+/// `POST /themes` 响应。
+#[derive(serde::Deserialize)]
+struct ThemeSubmissionBody {
+    submission: fluxdown_protocol::CloudThemeSubmissionDto,
+}
+
+/// `GET /themes/mine` 响应。
+#[derive(serde::Deserialize)]
+struct ThemeMineBody {
+    submissions: Vec<fluxdown_protocol::CloudThemeSubmissionDto>,
+}
+
 /// `GET /plugins/favorites/counts` 响应。
 #[derive(serde::Deserialize)]
 struct FavoriteCountsBody {
@@ -642,7 +857,7 @@ pub struct NotifyReportResult {
     pub outcome: String,
 }
 
-fn encode(value: &str) -> String {
+pub(crate) fn encode(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {

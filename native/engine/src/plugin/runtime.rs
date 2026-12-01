@@ -86,6 +86,8 @@ pub struct ArchiveResult {
     pub directories: Vec<String>,
     /// Legacy single-component output from existing plugins.
     pub folder_name: String,
+    /// Stable builtin category identifier; mutually exclusive with directory outputs.
+    pub category: String,
 }
 
 /// 一次平台登录动作。`action` 为 `begin`、`poll`、`cancel`、`logout` 或 `status`。
@@ -180,8 +182,8 @@ pub struct ResolveResult {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ResolveManifest {
-    /// 文件夹名/组名（gopeed `Res.Name` 同义）。空 = 由宿主用母任务文件名/
-    /// 首个条目名兜底（引擎自动裂变路径的语义，见 `on_resolve_ready`）。
+    /// 任务组显示名（不参与目录；需要目录写进 `items[].path`）。空 = 由宿主用
+    /// 母任务文件名/首个条目名兜底（见 `on_resolve_ready`）；成员共享公共目录时宿主改用该目录名。
     pub name: String,
     /// Root-level source classification hints shared by all manifest items.
     pub archive_metadata: Option<crate::model::ArchiveMetadata>,
@@ -347,7 +349,7 @@ pub enum PluginLogLevel {
 }
 
 /// 插件系统错误。`Overloaded`/`Timeout`/`MemoryLimitExceeded` 是 fail-closed 触发点。
-#[derive(thiserror::Error, Debug)]
+#[derive(thiserror::Error, Debug, Clone)]
 pub enum PluginError {
     #[error("manifest 非法: {0}")]
     ManifestInvalid(String),
@@ -375,6 +377,9 @@ pub enum PluginError {
     /// 错误归因到具体字段，`message` 是面向用户的原因。
     #[error("{message}")]
     InvalidSetting { key: String, message: String },
+    /// 公开渠道的安装撞上了私有商店来源的同标识插件。
+    #[error("插件 {0} 由 FluxCloud 私有商店安装，公开渠道不能覆盖它")]
+    PrivateSource(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -641,6 +646,10 @@ pub enum HostCall {
     ViewRefresh {
         session: String,
     },
+    ViewLocale {
+        session: String,
+        locale: String,
+    },
     ViewClose {
         session: String,
     },
@@ -729,6 +738,30 @@ pub trait HostEvents: Send + Sync {
     ) -> Result<serde_json::Value, PluginError> {
         Err(PluginError::Runtime(
             "archive rule management is unsupported".to_string(),
+        ))
+    }
+
+    /// Load a bounded image resource owned by an active view session.
+    async fn image_load(
+        &self,
+        _identity: &str,
+        _session: &str,
+        _options: super::images::ImageLoadOptions,
+    ) -> Result<String, PluginError> {
+        Err(PluginError::Runtime(
+            "plugin images are unsupported".to_string(),
+        ))
+    }
+
+    /// Release a session-owned image after removing every use of its reference.
+    async fn image_release(
+        &self,
+        _identity: &str,
+        _session: &str,
+        _src: &str,
+    ) -> Result<(), PluginError> {
+        Err(PluginError::Runtime(
+            "plugin images are unsupported".to_string(),
         ))
     }
 }
@@ -861,6 +894,18 @@ pub trait PluginBridge: Send + Sync {
         plugin_id: &str,
         req: BridgeHttpRequest,
     ) -> Result<BridgeHttpResponse, PluginError>;
+
+    /// Fetch bounded binary image bytes through the plugin's guarded network egress.
+    async fn image_request(
+        &self,
+        _plugin_id: &str,
+        _req: BridgeHttpRequest,
+        _hosts: Vec<String>,
+    ) -> Result<Vec<u8>, PluginError> {
+        Err(PluginError::Runtime(
+            "plugin image fetch is unsupported".to_string(),
+        ))
+    }
 
     /// 读取插件自己的认证档案。默认 bridge 不提供认证能力。
     async fn auth_get(

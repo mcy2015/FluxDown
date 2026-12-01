@@ -3,6 +3,7 @@
 
 import type { JsonValue } from './common';
 import type { ErrorReason } from './error';
+import type { MarketEntryDto } from './plugin';
 import type { CreateGroupRequest } from './queue';
 import type { CreateTaskRequest } from './task';
 
@@ -277,6 +278,18 @@ export interface PluginFavoriteSetRequest {
   favorited: boolean;
 }
 
+/** 私有插件目录：未登录 `signedIn=false` 且 `entries` 为空；条目 `channel === 'private'`，`mirrors` 恒空。 */
+export interface PrivatePluginListDto {
+  signedIn: boolean;
+  entries: MarketEntryDto[];
+}
+
+/** `version` = 用户确认权限时看到的版本；云端当前可装版本不一致时以 `marketVersionChanged` 拒绝。 */
+export interface PrivatePluginInstallRequest {
+  pluginId: string;
+  version: string;
+}
+
 export interface PluginFavoriteResultDto {
   pluginId: string;
   favorited: boolean;
@@ -444,12 +457,26 @@ export interface ShellStatusDto {
   globalShortcuts?: GlobalShortcutsStatusDto;
 }
 
-/** 完成后关机状态。 */
+/** 定时完成动作：关机、睡眠或退出桌面应用。 */
+export type PowerAction = 'shutdown' | 'sleep' | 'quit';
+
+/** One-shot low-speed condition: 1..=1 GiB/s, continuously for 60..=86400 seconds. */
+export interface PowerLowSpeedCondition {
+  thresholdBps: number;
+  durationSecs: number;
+}
+
+/** 定时电源动作状态。 */
 export interface PowerStatusDto {
   /** 已排定的延迟（秒）；null = 未启用。 */
   armedDelaySecs: number | null;
-  /** 全部任务结束、开始倒计时后的剩余秒数；等待任务完成阶段为 null。 */
+  /** 倒计时剩余秒数；等待触发条件（含 daemon 断连）或未启用时为 null。 */
   countdownRemainingSecs: number | null;
+  /** 已排定的操作；未启用时为默认值（旧 agent 缺省 = shutdown）。 */
+  action?: PowerAction;
+  lowSpeed?: PowerLowSpeedCondition | null;
+  /** null = not currently qualifying (paused / local work / disconnected / speed recovered). */
+  lowSpeedElapsedSecs?: number | null;
 }
 
 export interface SyncStatusDto {
@@ -463,8 +490,121 @@ export interface SyncStatusDto {
   /** 不可自动恢复的错误（设备超限/未受信任）暂停重试。 */
   halted?: boolean;
   lastSyncedAtUnixMs?: number | null;
-  /** 本设备不参与云同步的同步目录键。 */
+  /** 本设备当前不参与云同步的同步目录键（显式选择、默认本机专属项与未确认新代次的项）。 */
   localOnlyKeys?: string[];
+  /** 有尚未确认的同步目录新代次时为该代次号；调用 `agent.sync.ackGeneration` 确认。 */
+  pendingGeneration?: number;
+  /** 待处理项数量（见 `agent.sync.pending`）；旧 agent 缺省 = 0。 */
+  pendingCount?: number;
+}
+
+/** `agent.sync.scope`：按组列出同步项与集合成员。不含任何设置值。 */
+export interface SyncScopeDto {
+  groups: SyncScopeGroupDto[];
+}
+
+export interface SyncScopeGroupDto {
+  /** `SyncGroup::id`（`appearance` / `rss` / `plugins` …）。 */
+  id: string;
+  items: SyncScopeItemDto[];
+}
+
+export type SyncScopeItemKind = 'setting' | 'collection' | 'member';
+
+export type SyncScopeItemState =
+  | 'synced'
+  | 'dirty'
+  | 'local'
+  | 'pending'
+  | 'unsupported'
+  | 'unsyncable'
+  | 'tooLarge';
+
+/** 同步范围的一项：设置键、集合范围键，或集合成员。 */
+export interface SyncScopeItemDto {
+  /** 同步键（`setLocalOnly` 用它切换）。 */
+  key: string;
+  kind: SyncScopeItemKind;
+  /** 设置项 / 集合 = 同步键本身（客户端按键查文案）；成员 = 显示名（订阅名 / 插件名）。 */
+  label: string;
+  synced: boolean;
+  defaultSynced: boolean;
+  /** 用户显式选择过（不同于目录默认值）。 */
+  overridden: boolean;
+  state: SyncScopeItemState;
+  /**
+   * 状态原因稳定码：`credentials` / `consent` / `needsPlugin` / `localPackage` / `devMode` /
+   * `featureMissing` / `needsAppUpdate`。
+   */
+  reason?: string;
+  /** 值含不上云的凭据 / 设备字段。 */
+  hasLocalFields?: boolean;
+  lastDevice?: string;
+  editedAtUnixMs?: number;
+  /** 仅 `kind = collection`：当前入站 / 删除策略；缺省 = 默认（auto / follow / rssAutoDownload）。 */
+  policy?: SyncCollectionPolicyDto;
+  children?: SyncScopeItemDto[];
+}
+
+export type SyncIncoming = 'auto' | 'ask';
+export type SyncDeletes = 'follow' | 'keep';
+
+/** 集合的入站 / 删除策略（设备本地）。 */
+export interface SyncCollectionPolicyDto {
+  incoming: SyncIncoming;
+  deletes: SyncDeletes;
+  /** 仅 RSS：同步来的订阅在此设备自动下载。 */
+  rssAutoDownload: boolean;
+}
+
+export type SyncPendingKind = 'credentials' | 'consent' | 'needsPlugin' | 'incoming' | 'bulkDelete';
+
+/** 待处理项。`fields` 只含共享字段（不含凭据），供「补填」表单预填。 */
+export interface SyncPendingDto {
+  id: string;
+  kind: SyncPendingKind;
+  /** 相关同步键（成员键或集合范围键）。 */
+  key: string;
+  label: string;
+  /** 需要补填的字段名（`credentials` 时）。 */
+  missingFields?: string[];
+  fields?: JsonValue;
+  /** 批量删除闸门：将被删除的成员显示名。 */
+  members?: string[];
+  sourceDevice?: string;
+}
+
+/** `bulkDelete` 待处理项的 `acceptPending` 动作。 */
+export type SyncBulkDeleteAction = 'follow' | 'keep' | 'restore';
+
+/** `acceptPending` 的 `action`：`bulkDelete` 取 `SyncBulkDeleteAction`；RSS `credentials` 取 `urlHasNoCredentials`（地址不含凭据：直接建订阅，此后地址正常上云）。 */
+export type SyncAcceptAction = SyncBulkDeleteAction | 'urlHasNoCredentials';
+
+export type SyncBulkAction = 'upload' | 'apply' | 'delete';
+
+export interface SyncBulkChangeDto {
+  key: string;
+  label: string;
+  action: SyncBulkAction;
+}
+
+/** 覆盖 / 恢复的变更清单（`dryRun`）或执行结果。 */
+export interface SyncBulkPlanDto {
+  changes: SyncBulkChangeDto[];
+  applied: boolean;
+}
+
+export type SyncHistoryChange = 'changed' | 'added' | 'removed';
+
+/** 变更记录：应用到本机的一条云端变更（不含值）。 */
+export interface SyncHistoryEntryDto {
+  id: string;
+  key: string;
+  label: string;
+  change: SyncHistoryChange;
+  deviceName?: string;
+  atUnixMs: number;
+  revertible: boolean;
 }
 
 /**
@@ -503,6 +643,8 @@ export interface CategoryRouteDto {
   rules: CategoryRuleDto[];
   /** 「其他」分类的目录；缺省 = 不兜底。 */
   otherDir?: string;
+  /** Configured visible builtin category directories, keyed by stable builtinType. */
+  archiveCategories?: Record<string, string>;
 }
 
 /** `CategoryRouteDto.rules` 的单条普通分类。 */
@@ -550,8 +692,8 @@ export interface CaptureCreateGroupParams {
 }
 
 /**
- * `agent.capture.submitTorrentFile` 参数。`silent=true` 全选文件直接建任务；`silent=false`
- * 由 daemon 发 BT 文件选择请求。其余字段缺省时维持 daemon 默认目录 / 队列 / 立即开始。
+ * `agent.capture.submitTorrentFile` 参数。`silent=true` 且「免打扰下载」与「跳过二次选择」
+ * 偏好均开启时全选文件直接建任务；否则由 daemon 发 BT 文件选择请求。其余字段缺省时维持 daemon 默认目录 / 队列 / 立即开始。
  */
 export interface CaptureSubmitTorrentFileParams {
   path: string;

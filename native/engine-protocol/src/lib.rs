@@ -2,6 +2,8 @@
 //!
 //! 两端 crate 保持彼此独立；宿主只在边界调用本 crate 的命名函数。
 
+mod net_diag;
+mod task_edit;
 use fluxdown_engine::downloader::CapturedRequestBody;
 use fluxdown_engine::model::{
     BtFileEntry, CdnNodeInfo, GroupInfo, HlsQualityOption, QueueInfo, QueueOrderEntry,
@@ -17,6 +19,9 @@ use fluxdown_protocol::daemon::{
 };
 #[cfg(feature = "components")]
 use fluxdown_protocol::daemon::{ComponentFfmpegStatus, ComponentVersions, ComponentYtdlpStatus};
+use fluxdown_protocol::task_activity::HlsFragmentProgress;
+pub use net_diag::{net_interfaces_to_dto, net_measure_request, net_measure_to_dto};
+pub use task_edit::{task_edit_snapshot_to_dto, task_edit_to_engine, task_properties_to_dto};
 
 /// 将捕获请求体转换为引擎请求体。
 #[must_use]
@@ -55,6 +60,7 @@ pub fn category_route_to_engine(
         other_dir: route.other_dir,
         archive: None,
         archive_metadata: None,
+        archive_categories: route.archive_categories,
     }
 }
 
@@ -189,6 +195,9 @@ pub fn task_runtime_to_dto(
                 active: segment.active,
             })
             .collect(),
+        hls_fragments: runtime
+            .hls_fragments
+            .map(|(written, total)| HlsFragmentProgress { written, total }),
         source_bytes: runtime.source_bytes.map(source_bytes_to_dto),
     }
 }
@@ -243,6 +252,7 @@ pub fn task_info_to_dto(task: TaskInfo) -> TaskDto {
         ignore_tls_errors: task.ignore_tls_errors,
         file_missing: task.file_missing,
         completed_at: task.completed_at,
+        file_hash: task.file_hash,
         referrer: task.referrer,
         group_id: task.group_id,
         rss_source_id: task.rss_source_id,
@@ -260,6 +270,11 @@ pub fn task_info_to_dto(task: TaskInfo) -> TaskDto {
         seed_time_limit_minutes: task.seed_time_limit_minutes,
         seed_inactive_time_limit_minutes: task.seed_inactive_time_limit_minutes,
         seed_upload_limit_bps: task.seed_upload_limit_bps,
+        bt_sequential: task.bt_sequential,
+        bt_first_last_pieces_first: task.bt_first_last_pieces_first,
+        bt_download_limit_bps: task.bt_download_limit_bps,
+        bt_super_seeding: task.bt_super_seeding,
+        properties: task_properties_to_dto(task.properties),
     }
 }
 
@@ -380,10 +395,17 @@ pub fn rss_source_dto_to_engine(source: RssSourceDto) -> RssSourceInfo {
 #[must_use]
 pub fn rss_item_info_to_dto(item: RssItemInfo) -> RssItemDto {
     RssItemDto {
-        source_id: item.source_id,
         guid: item.guid,
         title: item.title,
         link: item.link,
+        image_count: if item.source_id.is_empty() {
+            0
+        } else {
+            item.image_urls
+                .as_ref()
+                .map_or(0, |urls| u8::try_from(urls.len()).unwrap_or_default())
+        },
+        source_id: item.source_id,
         enclosure_url: item.enclosure_url,
         enclosure_length: item.enclosure_length,
         pub_date: item.pub_date,
@@ -548,6 +570,7 @@ pub fn setting_field_to_dto(
     use fluxdown_engine::plugin::{SettingType, SettingWidget};
     use fluxdown_protocol::daemon::{SettingFieldDto, SettingOptionDto};
 
+    let sync = field.is_synced();
     let setting_type = match field.ty {
         SettingType::String => "string",
         SettingType::Number => "number",
@@ -585,13 +608,68 @@ pub fn setting_field_to_dto(
         helper_script: field.helper_script,
         helper_label: field.helper_label,
         pattern: field.pattern,
+        localizations: field
+            .localizations
+            .into_iter()
+            .map(|(locale, text)| {
+                (
+                    locale,
+                    fluxdown_protocol::plugin_i18n::SettingLocalizationDto {
+                        title: text.title,
+                        description: text.description,
+                        helper_label: text.helper_label,
+                        options: text.options,
+                    },
+                )
+            })
+            .collect(),
+        sync,
     }
 }
 
-/// 将已安装插件投影转换为 wire DTO。
+/// Convert a redacted load or operation diagnostic to its wire representation.
 #[cfg(feature = "plugins")]
 #[must_use]
-pub fn plugin_info_to_dto(
+pub fn plugin_failure_detail_to_dto(
+    diagnostic: fluxdown_engine::plugin::PluginFailureDiagnostic,
+) -> fluxdown_protocol::PluginFailureDetail {
+    use fluxdown_engine::plugin::PluginFailureDiagnostic as Diagnostic;
+    use fluxdown_protocol::PluginFailureDetail as Detail;
+
+    match diagnostic {
+        Diagnostic::ManifestUnreadable => Detail::ManifestUnreadable,
+        Diagnostic::ManifestUnknownField => Detail::ManifestUnknownField,
+        Diagnostic::ManifestJsonInvalid => Detail::ManifestJsonInvalid,
+        Diagnostic::ManifestIdentityInvalid => Detail::ManifestIdentityInvalid,
+        Diagnostic::ManifestNameMissing => Detail::ManifestNameMissing,
+        Diagnostic::ManifestVersionInvalid => Detail::ManifestVersionInvalid,
+        Diagnostic::ManifestMinAppVersionInvalid => Detail::ManifestMinAppVersionInvalid,
+        Diagnostic::ManifestUnknownPermission => Detail::ManifestUnknownPermission,
+        Diagnostic::ManifestAuthPermissionMissing => Detail::ManifestAuthPermissionMissing,
+        Diagnostic::ScriptCompileFailed => Detail::ScriptCompileFailed,
+        Diagnostic::ScriptCompileFailedAt { line, column } => {
+            Detail::ScriptCompileFailedAt { line, column }
+        }
+        Diagnostic::MissingFile { path } => Detail::MissingFile { path },
+        Diagnostic::LoadFailed => Detail::LoadFailed,
+        Diagnostic::NotDevPlugin => Detail::NotDevPlugin,
+    }
+}
+
+/// 将同一份插件快照转换为列表，并标出按完整 URL 匹配时重叠或重复的模式。
+#[cfg(feature = "plugins")]
+#[must_use]
+pub fn plugin_list_to_dtos(
+    plugins: Vec<fluxdown_engine::plugin::PluginInfo>,
+) -> Vec<fluxdown_protocol::daemon::PluginDto> {
+    plugin_conflicts::annotate(plugins.into_iter().map(plugin_info_to_dto).collect())
+}
+
+#[cfg(feature = "plugins")]
+mod plugin_conflicts;
+
+#[cfg(feature = "plugins")]
+fn plugin_info_to_dto(
     plugin: fluxdown_engine::plugin::PluginInfo,
 ) -> fluxdown_protocol::daemon::PluginDto {
     fluxdown_protocol::daemon::PluginDto {
@@ -613,8 +691,14 @@ pub fn plugin_info_to_dto(
         auth_supported: plugin.auth_supported,
         subscription_provider_ids: plugin.subscription_provider_ids,
         resolver_urls: plugin.resolver_urls,
+        resolver_url_conflicts: Vec::new(),
         load_status: plugin.load_status,
-        load_error: plugin.load_error,
+        load_error: if plugin.load_detail.is_some() {
+            "Plugin failed to load. See daemon diagnostics.".to_owned()
+        } else {
+            String::new()
+        },
+        load_detail: plugin.load_detail.map(plugin_failure_detail_to_dto),
         contributions: plugin_contributions_to_dto(&plugin.contributions, plugin.view_icons),
         risk: plugin.risk.as_str().to_owned(),
         consent_pending: plugin.consent_pending,
@@ -622,6 +706,8 @@ pub fn plugin_info_to_dto(
         network_hosts: plugin.network_hosts,
         package_dir: plugin.package_dir,
         package_revision: plugin.package_revision,
+        source: plugin.source,
+        origin: plugin.origin,
     }
 }
 
@@ -702,6 +788,36 @@ pub fn market_entry_to_dto(
         tags: entry.tags,
         permissions: entry.permissions,
         network_hosts: entry.network_hosts,
+        channel: None,
+        expires_at: None,
+    }
+}
+
+/// 将私有商店条目声明（`daemon.plugin.installPrivate`）还原为引擎条目：`mirrors` 恒空，
+/// `channel` / `expires_at` 是客户端展示字段，引擎不使用。
+#[cfg(feature = "plugins")]
+#[must_use]
+pub fn market_entry_from_dto(
+    dto: fluxdown_protocol::daemon::MarketEntryDto,
+) -> fluxdown_engine::plugin::MarketEntry {
+    fluxdown_engine::plugin::MarketEntry {
+        plugin_id: dto.plugin_id,
+        version: dto.version,
+        sequence: dto.sequence,
+        content_hash: dto.content_hash,
+        min_app_version: dto.min_app_version,
+        name: dto.name,
+        description: dto.description,
+        author: dto.author,
+        homepage: dto.homepage,
+        mirrors: Vec::new(),
+        publish_time: dto.publish_time,
+        yanked: dto.yanked,
+        tags: dto.tags,
+        permissions: dto.permissions,
+        network_hosts: dto.network_hosts,
+        sig_scheme: "none".to_owned(),
+        sigstore_bundle_ref: String::new(),
     }
 }
 
@@ -806,5 +922,29 @@ mod tests {
             }
             assert!(client.windows(2).all(|w| w[0].order < w[1].order));
         }
+    }
+
+    /// 云同步只认 manifest 的 `sync` 与控件类型：`password` / `folder` 恒不同步，
+    /// 作者可对其余控件声明 `"sync": false`，缺省为同步。
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn setting_dto_sync_flag_follows_manifest_and_widget() -> Result<(), serde_json::Error> {
+        let sync_of = |extra: serde_json::Value| -> Result<bool, serde_json::Error> {
+            let mut field = serde_json::json!({"key": "k", "title": "K", "type": "string"});
+            if let (Some(base), Some(extra)) = (field.as_object_mut(), extra.as_object()) {
+                base.extend(extra.clone());
+            }
+            let field: fluxdown_engine::plugin::SettingField = serde_json::from_value(field)?;
+            Ok(super::setting_field_to_dto(field).sync)
+        };
+        assert!(sync_of(serde_json::json!({}))?);
+        assert!(sync_of(serde_json::json!({"widget": "textarea"}))?);
+        assert!(!sync_of(serde_json::json!({"sync": false}))?);
+        assert!(!sync_of(serde_json::json!({"widget": "password"}))?);
+        assert!(!sync_of(
+            serde_json::json!({"widget": "password", "sync": true})
+        )?);
+        assert!(!sync_of(serde_json::json!({"widget": "folder"}))?);
+        Ok(())
     }
 }

@@ -1,16 +1,19 @@
 // 任务表 / 卡片共用的单元格与文案（移植 task_table.rs 的 status_label / status_detail / render_*_cell）。
 
 import { LoaderCircle } from 'lucide-react'
+import { useFileSizeUnits } from '../../../lib/fileSizeUnits'
 import { cn } from '../../../lib/cn'
+import { usePrefBool } from '../../../lib/rpc'
 import { FileIcon } from '../../../lib/icon-pack'
 import { Badge, Icon, Tooltip } from '../../../ui'
 import { reopenFileConflicts } from '../dialogs/fileConflict'
-import { percentLabel, sourceSite } from '../model/task'
+import { percentLabel } from '../model/task'
 import { localizeTaskError } from '../model/taskError'
 import type { DownloadTaskView } from '../model/task'
+import { HIDE_TASK_SOURCE_PREF } from '../model/viewPrefs'
 import type { ViewDensity } from '../model/viewPrefs'
 import { SegmentProgress } from './SegmentProgress'
-import { kindLabel, relaxedMeta, statusDetail, statusLabel, taskStatusClass } from './text'
+import { fileCellMeta, relaxedMeta, statusDetail, statusLabel, taskStatusClass } from './text'
 import type { Translate } from './text'
 
 /** 文件图标边长：常规与 GPUI 选择列紧凑档同为 `icon.lg`，宽松密度放进 32px 底块。 */
@@ -32,12 +35,12 @@ export function KindGlyph({ view, className, tile = false }: { view: DownloadTas
 }
 
 export function FileCell({ t, view, density, conflict }: { t: Translate; view: DownloadTaskView; density: ViewDensity; conflict: boolean }) {
+  const units = useFileSizeUnits()
   const twoLine = density !== 'compact'
   const relaxed = density === 'relaxed'
-  const site = sourceSite(view)
-  const category = kindLabel(t, view.kind)
+  const hideSource = usePrefBool(HIDE_TASK_SOURCE_PREF, false)
   // 宽松（旧 Flutter 默认布局）：名称中等字重 + 新副标题；其余密度：类别 · 站点。
-  const subtitle = relaxed ? relaxedMeta(t, view) : site === '' ? category : `${category} · ${site}`
+  const subtitle = relaxed ? relaxedMeta(t, view, hideSource, units) : fileCellMeta(t, view, hideSource)
   return (
     <div className="flex min-w-0 flex-col justify-center">
       <FileName t={t} view={view} className={relaxed ? 'text-sm font-medium' : 'text-sm'} conflict={conflict} />
@@ -85,14 +88,15 @@ function FileName({ t, view, className, conflict }: { t: Translate; view: Downlo
 }
 
 export function StatusCell({ t, view, density }: { t: Translate; view: DownloadTaskView; density: ViewDensity }) {
+  const units = useFileSizeUnits()
   const twoLine = density !== 'compact'
-  const detail = statusDetail(t, view)
+  const detail = statusDetail(t, view, units)
   const failedError = view.state === 'failed' && view.errorMessage.trim() !== ''
   const tooltip = failedError ? localizeTaskError(t, view.errorMessage) : twoLine ? undefined : (detail ?? undefined)
   return (
     <div className="tabular flex min-w-0 flex-col justify-center text-xs" title={tooltip}>
       <div className="flex min-w-0 items-center gap-1.5">
-        <span className={cn('truncate', taskStatusClass(view))}>{statusLabel(t, view)}</span>
+        <span className={cn('truncate', taskStatusClass(view))}>{statusLabel(t, view, units)}</span>
       </div>
       {twoLine && detail ? <div className="truncate text-xs text-text-tertiary">{detail}</div> : null}
     </div>

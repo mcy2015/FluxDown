@@ -5,14 +5,16 @@ import { STATE_RANK } from './task'
 import type { DownloadTaskView, TaskState } from './task'
 
 export const VIEW_PREFS_KEY = 'desktop.downloads.view'
+/** 设备本地偏好（缺省关，GPUI 与 Web 共用）：下载列表 / 详情副标题不展示来源站点（对应 GPUI `HIDE_TASK_SOURCE_PREF`）。 */
+export const HIDE_TASK_SOURCE_PREF = 'ui.hide_task_source'
 
 export type ViewDensity = 'comfortable' | 'compact' | 'relaxed'
-export type ViewGroupBy = 'none' | 'status' | 'date' | 'type' | 'queue' | 'site'
+export type ViewGroupBy = 'none' | 'status' | 'date' | 'type' | 'queue' | 'site' | 'directory' | 'content'
 export type ViewSortKey = 'smart' | 'created' | 'name' | 'size' | 'progress' | 'speed' | 'status'
 export type SortDir = 'asc' | 'desc'
 export type DetailPlacement = 'bottom' | 'right'
 
-export const GROUP_BY_OPTIONS: readonly ViewGroupBy[] = ['none', 'status', 'date', 'type', 'queue', 'site']
+export const GROUP_BY_OPTIONS: readonly ViewGroupBy[] = ['none', 'status', 'date', 'type', 'queue', 'site', 'directory', 'content']
 export const SORT_KEY_OPTIONS: readonly ViewSortKey[] = ['smart', 'created', 'name', 'size', 'progress', 'speed', 'status']
 
 export type ColumnKind =
@@ -418,6 +420,6 @@ export const stateGroupKey = (state: TaskState): string => state
 export function matchesQuery(view: DownloadTaskView, query: string): boolean {
   if (query === '') return true
   // 三个字段以换行拼接（搜索框是单行输入，查询词里不会有换行，不会跨字段误命中）。
-  if (view.searchFold === '') view.searchFold = `${view.nameFold}\n${view.url.toLowerCase()}\n${view.site.toLowerCase()}`
+  if (view.searchFold === '') view.searchFold = `${view.nameFold}\n${view.url.toLowerCase()}\n${view.site.toLowerCase()}\n${(view.dto?.properties?.tags ?? []).join('\n').toLowerCase()}`
   return view.searchFold.includes(query)
 }

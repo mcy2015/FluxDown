@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { CustomCategoryDto } from './rpc'
-import { autoFollowDir, dirUntouched, eligibleRoute, matchedCategory, modeDir, pickableCategories, routeBaseDir, routeFollows, routeFromCategories, routeFromPreference, routeSaveDir, wildcardMatches } from './categoryRoute'
+import { autoFollowDir, categoryModeFromPreference, categoryModePreference, dirUntouched, eligibleRoute, matchedCategory, modeDir, pickableCategories, routeBaseDir, routeFollows, routeFromCategories, routeFromPreference, routeSaveDir, wildcardMatches } from './categoryRoute'
 import type { CategoryRouteDto } from './rpc'
 
 declare const Bun: { file(path: URL): { json(): Promise<unknown> } }
@@ -49,7 +49,7 @@ describe('routeFromCategories', () => {
       cat('hidden', { saveDir: '/h', visible: false }),
       cat('other', { builtinType: 'other', saveDir: '/o' }),
     ])
-    expect(route).toEqual({ rules: [{ matchMode: 'regex', regexPattern: '^x' }], otherDir: '/o' })
+    expect(route).toEqual({ rules: [{ matchMode: 'regex', regexPattern: '^x' }], otherDir: '/o', archiveCategories: { other: '/o' } })
   })
 
   test('偏好值解析（数组 / JSON 字符串）', () => {
@@ -57,6 +57,16 @@ describe('routeFromCategories', () => {
     const expected = { rules: [{ matchMode: 'extension', extensions: ['mp4'], saveDir: '/v' }] }
     expect(routeFromPreference(list)).toEqual(expected)
     expect(routeFromPreference(JSON.stringify(list))).toEqual(expected)
+  })
+  test('归档按稳定内置类型跟随改名和目录变化，不猜自定义分类', () => {
+    const image = cat('builtin_image', { builtinType: 'image', name: '摄影收藏', saveDir: ' /photos ' })
+    const first = routeFromCategories([image, cat('custom', { name: '音频', saveDir: '/custom' })])
+    expect(first.archiveCategories).toEqual({ image: '/photos' })
+    image.saveDir = '/new-photos'
+    expect(routeFromCategories([image]).archiveCategories).toEqual({ image: '/new-photos' })
+    expect(first.archiveCategories).toEqual({ image: '/photos' })
+    expect(routeFromCategories([{ ...image, visible: false }]).archiveCategories).toBeUndefined()
+    expect(routeFromCategories([{ ...image, saveDir: '' }]).archiveCategories).toBeUndefined()
   })
 })
 
@@ -157,5 +167,34 @@ describe('auto follow / mode', () => {
     expect(modeDir({ kind: 'category', id: 'v' }, options, '/d', null)).toBe('/v')
     expect(modeDir({ kind: 'none' }, options, '/d', '/v')).toBe('/d')
     expect(modeDir({ kind: 'auto' }, options, '/d', null)).toBe('/d')
+  })
+})
+
+describe('remembered category mode', () => {
+  const categories = [
+    cat('visible', { saveDir: '/visible' }),
+    cat('hidden', { saveDir: '/hidden', visible: false }),
+    cat('empty', { saveDir: ' ' }),
+    cat('all', { saveDir: '/all', builtinType: 'all' }),
+  ]
+
+  test('restores only valid picker choices and falls back to Auto for malformed or stale values', () => {
+    expect(categoryModeFromPreference(undefined, categories)).toEqual({ kind: 'auto' })
+    expect(categoryModeFromPreference('garbage', categories)).toEqual({ kind: 'auto' })
+    expect(categoryModeFromPreference('category:', categories)).toEqual({ kind: 'auto' })
+    for (const id of ['hidden', 'empty', 'all', 'removed']) {
+      expect(categoryModeFromPreference(`category:${id}`, categories)).toEqual({ kind: 'auto' })
+    }
+    expect(categoryModeFromPreference('none', categories)).toEqual({ kind: 'none' })
+    expect(categoryModeFromPreference('category:visible', categories)).toEqual({ kind: 'category', id: 'visible' })
+  })
+
+  test('serializes modes and explicit category directory does not route', () => {
+    const mode = { kind: 'category' as const, id: 'visible' }
+    expect(categoryModePreference({ kind: 'auto' })).toBe('auto')
+    expect(categoryModePreference({ kind: 'none' })).toBe('none')
+    expect(categoryModePreference(mode)).toBe('category:visible')
+    expect(modeDir(mode, categories, '/default', '/predicted')).toBe('/visible')
+    expect(eligibleRoute({ rules: [] }, mode, false, '/visible', '/default')).toBeNull()
   })
 })

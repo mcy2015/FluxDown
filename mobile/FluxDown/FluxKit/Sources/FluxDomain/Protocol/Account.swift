@@ -613,7 +613,13 @@ public enum AccountRules {
         case "targetDeviceOffline": "errReasonTargetDeviceOffline"
         case "taskStateConflict": "errReasonTaskStateConflict"
         case "taskDeviceMismatch": "errReasonTaskDeviceMismatch"
+        case "remoteTaskGone": "errReasonRemoteTaskGone"
+        case "syncInvalidHeaders": "errReasonSyncInvalidHeaders"
+        case "syncCredentialRequired": "errReasonSyncCredentialRequired"
+        case "syncFeatureMissing": "errReasonSyncFeatureMissing"
         case "saveDirUnavailable": "errReasonSaveDirUnavailable"
+        case "taskFileClearPending": "errReasonTaskFileClearPending"
+        case "browserRequestRequired": "taskErrorPostOnlyResume"
         default: nil
         }
     }

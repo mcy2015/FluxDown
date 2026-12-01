@@ -3,7 +3,10 @@
 //! 按分类与子 Tab 分区；宽视口使用双列分组卡片。
 
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Duration;
 
+use fluxdown_ui_components::toast;
 use fluxdown_ui_components::{
     ControlExt as _, FluxIcon, nav_icon_color, segmented_tabs, sidebar_navigation_button,
 };
@@ -11,16 +14,17 @@ use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
     AnyView, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
+    ParentElement, Render, SharedString, Styled, Task, Window, div, prelude::FluentBuilder as _,
+    px,
 };
 use gpui_component::{
     Icon, WindowExt as _,
     input::{Input, InputState},
-    notification::Notification,
     scroll::ScrollableElement as _,
     v_flex,
 };
 
+use crate::push_view::WindowAction;
 use crate::search::SettingsTarget;
 use crate::sections::{
     self, SectionContext, about, api, appearance, bt, doctor, download, ed2k, general, notify,
@@ -30,9 +34,12 @@ use crate::store::{SettingsErrorKind, SettingsStore};
 use crate::ui::{
     CONTENT_PADDING_LEFT, CONTENT_PADDING_RIGHT, SettingsPage, meta_text, page_heading,
 };
+use crate::version_button::VersionHostAction;
 
 /// 分类导航列宽（与下载侧栏默认宽一致）。
 const SIDEBAR_WIDTH: f32 = 200.;
+/// BT 端口映射状态的轮询间隔。
+const PORT_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 「推介有奖」页的可见性：app 依「已登录 + 设备本地偏好」维护，设置窗口与搜索索引共用。
 #[derive(Debug, Default)]
@@ -68,8 +75,8 @@ pub(crate) enum ReferralPage {
     Shown(Option<AnyView>),
 }
 
-/// app 注入的外部内容：账户 / 推介页与扩展页由对应 capability 提供；活动栏开关由 app 的
-/// 活动栏注册表派生。
+/// app 注入的外部内容与宿主动作：账户 / 推介页与扩展页由对应 capability 提供；活动栏开关由
+/// app 的活动栏注册表派生。
 #[derive(Default)]
 pub struct SettingsContentSlots {
     pub account: Option<AnyView>,
@@ -78,6 +85,8 @@ pub struct SettingsContentSlots {
     pub referral: Option<VisibleSlot>,
     /// 「通用 → 活动栏」分区的开关行，按活动栏自上而下顺序。
     pub activity_bar: Vec<ActivityBarToggle>,
+    /// 打开独立的更新窗口（版本信息、更新日志与更新动作）；缺省时「关于」页不显示更新日志按钮。
+    pub open_update_prompt: Option<VersionHostAction>,
 }
 
 /// 活动栏可选入口的可见性开关：一个布尔偏好（缺省视为显示）+ 标题 / 描述文案键。
@@ -98,6 +107,8 @@ pub struct SettingsView {
     selected: SharedString,
     /// 每个分类会话内记住的子 Tab id。
     tab_by_page: HashMap<SharedString, &'static str>,
+    /// BT「连接」页签可见且端口映射开启时的状态轮询；离开即丢弃（`Task` drop 即取消）。
+    port_status_poll: Option<Task<()>>,
 }
 
 impl SettingsView {
@@ -133,12 +144,12 @@ impl SettingsView {
                             | SettingsErrorKind::GatewayRestartFailed
                     ) =>
                 {
-                    Some(Notification::error(
+                    Some(toast::error(
                         translator.text(error.kind.i18n_key()).to_owned(),
                     ))
                 }
                 None if snapshot.last_notice() == Some("apiServiceRestarted") => {
-                    Some(Notification::success(translator.text_with(
+                    Some(toast::success(translator.text_with(
                         "apiServiceRestarted",
                         &[("port", &snapshot.gateway().port.to_string())],
                     )))
@@ -153,10 +164,12 @@ impl SettingsView {
         })
         .detach();
         // 站点凭据由新建任务等流程在窗口外写入且无事件推送：每次打开窗口重新加载一次。
-        // 系统集成状态上次失败的话，重新打开窗口也给一次重试机会。
+        // 系统集成状态上次失败的话，重新打开窗口也给一次重试机会。浏览器扩展可能已在浏览器里
+        // 启用 / 移除，同样重新检测（保留旧结果直到新结果到达）。
         store.update(cx, |store, _| {
             store.reset_load("siteAuth");
             store.reset_load("integration");
+            store.reset_load(crate::store::BROWSER_EXTENSION_LOAD);
         });
         let placeholder = translator.read(cx).text("settingsSearchHint").to_owned();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
@@ -171,6 +184,7 @@ impl SettingsView {
             search,
             selected: SharedString::from("general"),
             tab_by_page: HashMap::new(),
+            port_status_poll: None,
         }
     }
 
@@ -212,9 +226,26 @@ impl SettingsView {
 
     fn pages(&self, cx: &mut Context<Self>) -> Vec<SettingsPage> {
         let translator = self.translator.read(cx).clone();
+        // 账户页由 app 注入；有账户页才能引导登录。
+        let open_account = self.slots.account.is_some().then(|| {
+            let view = cx.entity().downgrade();
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                let target = SettingsTarget {
+                    page: "account",
+                    tab: "",
+                    row: None,
+                };
+                let Ok(()) = view.update(cx, |this, cx| this.reveal(&target, window, cx)) else {
+                    // 设置视图已释放，结束回调，不再更新状态。
+                    return;
+                };
+            }) as WindowAction
+        });
         let ctx = SectionContext {
             store: &self.store,
             translator: &translator,
+            open_update_prompt: self.slots.open_update_prompt.clone(),
+            open_account,
         };
         build_pages(
             &ctx,
@@ -234,7 +265,7 @@ impl SettingsView {
     /// 定位到设置项：切到目标分类与子 Tab；指向具体行时以行标题填入搜索框筛出该行，
     /// 指向分类 / Tab 时清空搜索。
     pub fn reveal(&mut self, target: &SettingsTarget, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected = SharedString::from(target.page);
+        self.select_page(SharedString::from(target.page), cx);
         if !target.tab.is_empty() {
             self.tab_by_page
                 .insert(SharedString::from(target.page), target.tab);
@@ -243,6 +274,30 @@ impl SettingsView {
         self.search
             .update(cx, |search, cx| search.set_value(query, window, cx));
         cx.notify();
+    }
+
+    /// BT「连接」页签可见时每 [`PORT_STATUS_POLL_INTERVAL`] 拉一次，不可见即停。
+    /// 重叠请求由 store 的在途标记挡掉。
+    fn sync_port_status_poll(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible {
+            self.port_status_poll = None;
+            return;
+        }
+        if self.port_status_poll.is_some() {
+            return;
+        }
+        let store = self.store.downgrade();
+        self.port_status_poll = Some(cx.spawn(async move |_, cx| {
+            loop {
+                let Ok(()) = store.update(cx, |store, cx| store.load_bt_port_status(cx)) else {
+                    // 设置存储已释放，结束轮询。
+                    return;
+                };
+                cx.background_executor()
+                    .timer(PORT_STATUS_POLL_INTERVAL)
+                    .await;
+            }
+        }));
     }
 
     fn render_nav_item(&self, page: &SettingsPage, cx: &mut Context<Self>) -> impl IntoElement {
@@ -261,10 +316,19 @@ impl SettingsView {
         )
         .on_click(cx.listener(move |this, _, _, cx| {
             if this.selected != key {
-                this.selected = key.clone();
-                cx.notify();
+                this.select_page(key.clone(), cx);
             }
         }))
+    }
+
+    /// 切换分类：清掉上一分类的页面级视图状态（展开 / 收起等），下次进入恢复默认。
+    fn select_page(&mut self, key: SharedString, cx: &mut Context<Self>) {
+        if self.selected != key {
+            self.store
+                .update(cx, |store, cx| store.clear_page_view_state(cx));
+        }
+        self.selected = key;
+        cx.notify();
     }
 
     fn render_sidebar(&self, pages: &[SettingsPage], cx: &mut Context<Self>) -> impl IntoElement {
@@ -358,7 +422,6 @@ impl SettingsView {
     fn render_content(
         &self,
         page: &SettingsPage,
-        content_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -404,7 +467,7 @@ impl SettingsView {
                     .pr(px(CONTENT_PADDING_RIGHT))
                     .pt(tokens.spacing.lg + tokens.spacing.xs)
                     .pb(tokens.spacing.xl)
-                    .child(page.render_tab(tab_id, content_width, window, cx));
+                    .child(page.render_tab(tab_id, window, cx));
                 // 占满高度的注入视图自管滚动（固定头部 + 局部滚动），宿主不再包滚动容器。
                 if fill {
                     body.into_any_element()
@@ -489,16 +552,14 @@ impl Render for SettingsView {
         {
             self.selected = SharedString::from(first.key);
         }
-        // 内容区可用宽度：窗口宽 - 侧栏 - 左右留白（列数判定用，不参与布局）。
-        let content_width = f32::from(window.viewport_size().width)
-            - f32::from(active_theme(cx).text_extent(SIDEBAR_WIDTH))
-            - CONTENT_PADDING_LEFT
-            - CONTENT_PADDING_RIGHT;
         let feedback = self.feedback(cx);
         let active = pages
             .iter()
             .find(|page| self.selected == page.key)
             .or_else(|| pages.first());
+        let port_status_visible =
+            active.is_some_and(|page| page.key == "bt" && self.active_tab_id(page) == "connection");
+        self.sync_port_status_poll(port_status_visible, cx);
 
         v_flex()
             .size_full()
@@ -523,9 +584,7 @@ impl Render for SettingsView {
                     .flex()
                     .items_stretch()
                     .child(self.render_sidebar(&pages, cx))
-                    .children(
-                        active.map(|page| self.render_content(page, content_width, window, cx)),
-                    ),
+                    .children(active.map(|page| self.render_content(page, window, cx))),
             )
     }
 }

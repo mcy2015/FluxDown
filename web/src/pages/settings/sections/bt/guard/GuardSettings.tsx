@@ -1,6 +1,7 @@
-// 设置 › BT › 防吸血：总开关与状态、今日统计、检测规则、阈值、处置、豁免、云名单、过滤文件订阅、证据上报。
+// 设置 › BT › 防吸血：总开关与状态、今日统计、检测规则、客户端规则、阈值、处置、豁免、云名单、过滤文件订阅、证据上报。
 
 import { useState } from 'react'
+import { byteUnit, useFileSizeUnits } from '../../../../../lib/fileSizeUnits'
 import { useT } from '../../../../../i18n'
 import { cloudStatusKind, reportGate, reportSwitchDisabled } from '../../../../../lib/btGuard'
 import type { CloudStatusKind } from '../../../../../lib/btGuard'
@@ -14,6 +15,7 @@ import { ListEditorRow } from '../../subscription'
 import { formatUnix } from '../../subscription/listFormat'
 import { useGuardState, useLoggedIn } from './useGuard'
 import type { GuardStateResult } from './useGuard'
+import { ClientRulesSection } from './ClientRulesSection'
 
 const RULES = [
   { key: 'bt_guard_rule_excessive', title: 'btGuardRuleExcessive', desc: 'btGuardRuleExcessiveDesc' },
@@ -45,8 +47,19 @@ function GeneralSection({ guard }: { guard: GuardStateResult }) {
   return (
     <SettingsSection title={t('btGuardSectionGeneral')}>
       <DaemonSwitchRow configKey="bt_guard_enabled" titleKey="btGuardEnabled" descKey="btGuardEnabledDesc" />
-      <SettingsCustomRow>
-        <span className="text-xs text-muted-foreground">{status}</span>
+      <SettingsCustomRow className="flex items-center justify-between gap-3">
+        <span className="min-w-0 flex-1 text-xs text-muted-foreground">{status}</span>
+        {data !== null ? (
+          <Button
+            variant="outline"
+            onClick={() => {
+              rpc.daemon.bt.guard.cloudRefresh().catch(toastRpcError)
+              reload()
+            }}
+          >
+            {t('btGuardReload')}
+          </Button>
+        ) : null}
       </SettingsCustomRow>
       {error !== null && data === null ? <LoadFailed message={error} onReload={reload} /> : null}
     </SettingsSection>
@@ -63,6 +76,7 @@ function StatCell({ label, value }: { label: string; value: string }) {
 }
 
 function StatsSection({ data }: { data: BtGuardStateDto | null }) {
+  const units = useFileSizeUnits()
   const t = useT()
   if (data === null) return null
   const { stats, counts } = data
@@ -73,7 +87,7 @@ function StatsSection({ data }: { data: BtGuardStateDto | null }) {
           <StatCell label={t('btGuardStatObserved')} value={String(stats.todayObserved)} />
           <StatCell label={t('btGuardStatEnforced')} value={String(stats.todayEnforced)} />
           <StatCell label={t('btGuardStatBlocked')} value={String(stats.todayBlockedConnections)} />
-          <StatCell label={t('btGuardStatRefusedBytes')} value={formatBytes(stats.todayRefusedBytes)} />
+          <StatCell label={t('btGuardStatRefusedBytes')} value={formatBytes(stats.todayRefusedBytes, units)} />
         </div>
       </SettingsCustomRow>
       <SettingsCustomRow>
@@ -95,11 +109,12 @@ function RulesSection({ disabled }: { disabled: boolean }) {
 }
 
 function ThresholdsSection({ disabled }: { disabled: boolean }) {
+  const units = useFileSizeUnits()
   const t = useT()
   return (
     <SettingsSection title={t('btGuardSectionThresholds')}>
       <DaemonNumberRow configKey="bt_guard_excess_ratio_pct" titleKey="btGuardExcessRatio" descKey="btGuardExcessRatioDesc" unit={t('btGuardUnitPercent')} disabled={disabled} />
-      <DaemonNumberRow configKey="bt_guard_min_torrent_mib" titleKey="btGuardMinTorrent" descKey="btGuardMinTorrentDesc" unit={t('btGuardUnitMib')} disabled={disabled} />
+      <DaemonNumberRow configKey="bt_guard_min_torrent_mib" titleKey="btGuardMinTorrent" descKey="btGuardMinTorrentDesc" unit={byteUnit(2, units)} disabled={disabled} />
       <DaemonNumberRow configKey="bt_guard_rewind_tolerance_pct" titleKey="btGuardRewindTolerance" descKey="btGuardRewindToleranceDesc" unit={t('btGuardUnitPercent')} disabled={disabled} />
       <DaemonNumberRow configKey="bt_guard_ipv6_prefix" titleKey="btGuardIpv6Prefix" descKey="btGuardIpv6PrefixDesc" disabled={disabled} />
     </SettingsSection>
@@ -107,10 +122,11 @@ function ThresholdsSection({ disabled }: { disabled: boolean }) {
 }
 
 function ActionsSection({ disabled }: { disabled: boolean }) {
+  const units = useFileSizeUnits()
   const t = useT()
   return (
     <SettingsSection title={t('btGuardSectionActions')}>
-      <DaemonNumberRow configKey="bt_guard_throttle_kib" titleKey="btGuardThrottleKib" descKey="btGuardThrottleKibDesc" unit={t('btGuardUnitKibps')} disabled={disabled} />
+      <DaemonNumberRow configKey="bt_guard_throttle_kib" titleKey="btGuardThrottleKib" descKey="btGuardThrottleKibDesc" unit={`${byteUnit(1, units)}/s`} disabled={disabled} />
       <DaemonNumberRow configKey="bt_guard_ban_base_hours" titleKey="btGuardBanBaseHours" descKey="btGuardBanBaseHoursDesc" unit={t('timeUnitHours')} disabled={disabled} />
       <DaemonNumberRow configKey="bt_guard_ban_max_days" titleKey="btGuardBanMaxDays" unit={t('timeUnitDays')} disabled={disabled} />
       <DaemonEnumRow
@@ -322,6 +338,7 @@ export function GuardSettingsTab() {
       <GeneralSection guard={guard} />
       <StatsSection data={guard.data} />
       <RulesSection disabled={off} />
+      <ClientRulesSection data={guard.data} disabled={off} />
       <ThresholdsSection disabled={off} />
       <ActionsSection disabled={off} />
       <ExemptionsSection disabled={off} />

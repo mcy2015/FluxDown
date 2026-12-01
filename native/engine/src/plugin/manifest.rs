@@ -14,7 +14,7 @@
 //! （`packages/plugin-sdk/src/manifest.ts::validatePackage`）做准入，市场收录的包必须能在客户端
 //! 安装：改字段、权限、事件、设置矩阵或安装限制时同步 SDK 并发版，索引仓自动同步。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -73,6 +73,21 @@ pub struct SettingOption {
     pub label: String,
 }
 
+/// Optional display-text overrides for one client locale; setting values never change.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingLocalization {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub helper_label: Option<String>,
+    /// Existing option value → translated label.
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
+}
+
 /// 声明式设置项。engine 侧唯一校验语义源。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -111,9 +126,126 @@ pub struct SettingField {
     /// 辅助脚本按钮文案（空则宿主用默认文案「复制获取脚本」）。
     #[serde(default)]
     pub helper_label: Option<String>,
+    /// 是否随云同步上云。缺省（未写）按凭据启发式推导：带 `helper_script`，或 key / 标题里有
+    /// 凭据类**整词**（cookie / token / secret / passkey / apikey / auth / session / password 等，
+    /// 按驼峰 / 下划线 / 空格拆词比较，`author` 这类只是前缀相同的词不算）或中文凭据词的字段不同步，
+    /// 其余同步；作者可显式写 `true` / `false` 覆盖启发式。`password` / `folder` 控件无论此字段
+    /// 如何都不同步，见 [`SettingField::is_synced`]。
+    #[serde(
+        default,
+        deserialize_with = "deserialize_explicit_sync",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sync: Option<bool>,
+    /// Client-local display text; absent translations fall back to the original text.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub localizations: BTreeMap<String, SettingLocalization>,
+}
+
+/// key / 标题里出现即视为凭据的整词（小写；比较时也接受复数 `-s`，相邻两词拼接后同样参与比较，
+/// 覆盖 `apiKey` / `pass_key` 这类写法）。
+const CREDENTIAL_WORDS: [&str; 14] = [
+    "cookie",
+    "token",
+    "secret",
+    "passkey",
+    "apikey",
+    "accesskey",
+    "auth",
+    "authorization",
+    "session",
+    "sessionid",
+    "password",
+    "passwd",
+    "pwd",
+    "credential",
+];
+
+/// 中文标题里的凭据词（子串匹配）。
+const CREDENTIAL_CJK: [&str; 6] = ["密码", "口令", "令牌", "密钥", "凭证", "凭据"];
+
+/// 按非字母数字分隔与驼峰边界拆词（`cookieJar` → cookie / jar，`APIKey` → api / key），统一小写。
+fn split_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (index, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let prev = index.checked_sub(1).and_then(|i| chars.get(i)).copied();
+        let next = chars.get(index + 1).copied();
+        let boundary = ch.is_ascii_uppercase()
+            && prev.is_some_and(|p| {
+                p.is_ascii_lowercase()
+                    || p.is_ascii_digit()
+                    || (p.is_ascii_uppercase() && next.is_some_and(|n| n.is_ascii_lowercase()))
+            });
+        if boundary && !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn is_credential_word(word: &str) -> bool {
+    let singular = word.strip_suffix('s').unwrap_or(word);
+    CREDENTIAL_WORDS.contains(&word) || CREDENTIAL_WORDS.contains(&singular)
+}
+
+fn mentions_credential(text: &str) -> bool {
+    if CREDENTIAL_CJK.iter().any(|hint| text.contains(hint)) {
+        return true;
+    }
+    let words = split_words(text);
+    words.iter().any(|word| is_credential_word(word))
+        || words
+            .windows(2)
+            .any(|pair| is_credential_word(&format!("{}{}", pair[0], pair[1])))
+}
+
+/// 写出的 `sync` 必须是布尔：显式 `null` 不等于「缺省」，与 SDK 校验一致地拒绝。
+fn deserialize_explicit_sync<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
 }
 
 impl SettingField {
+    /// 作者未声明 `sync` 时的保守缺省：看起来像凭据的自由文本字段不上云。
+    /// 数字 / 开关 / 下拉选项承载不了凭据，不参与启发式（避免「Max sessions」「Use auth」被误判）。
+    fn looks_like_credential(&self) -> bool {
+        if !matches!(
+            self.effective_widget(),
+            SettingWidget::Text | SettingWidget::Textarea
+        ) {
+            return false;
+        }
+        self.helper_script.is_some()
+            || mentions_credential(&self.key)
+            || mentions_credential(&self.title)
+    }
+
+    /// 该设置项是否可随云同步：控件不是 `password` / `folder`（凭据与本机路径永不上云），
+    /// 且作者显式声明了 `"sync": true`，或未声明且字段看起来不是凭据。
+    pub fn is_synced(&self) -> bool {
+        if matches!(
+            self.effective_widget(),
+            SettingWidget::Password | SettingWidget::Folder
+        ) {
+            return false;
+        }
+        self.sync.unwrap_or_else(|| !self.looks_like_credential())
+    }
+
     /// widget 缺省按 type 推导。
     pub fn effective_widget(&self) -> SettingWidget {
         self.widget.unwrap_or(match self.ty {
@@ -138,7 +270,8 @@ pub struct ResolverDecl {
     #[serde(rename = "match")]
     pub match_decl: MatchDecl,
     pub entry: String,
-    /// 单次 resolve 超时（毫秒）。可下调宿主预算，不可超 30s 硬顶。
+    /// 单次 resolve 超时（毫秒）。缺省取宿主默认 10s；可上调，超过 120s 硬顶按硬顶裁剪
+    /// （`quickjs::RESOLVE_TIMEOUT_CEILING`；0.6.8 及更早版本的硬顶是 30s）。
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     /// 单次 resolve 的 QuickJS 堆上限（MiB）。缺省取宿主默认 64 MiB；可上调，超过
@@ -230,6 +363,9 @@ pub struct MainDecl {
     /// 是否随 daemon 启动常驻（需 `background` 权限）。
     #[serde(default)]
     pub background: bool,
+    /// `flux.images.load` 可请求的来源主机；并入用户授权的网络主机集合。
+    #[serde(default)]
+    pub image_hosts: Vec<String>,
 }
 
 /// 视图放置位置。
@@ -792,14 +928,19 @@ impl PluginManifest {
         }
     }
 
-    /// 所有 view `desktop.networkHosts` 的排序去重并集。
+    /// `main.imageHosts`、view `desktop.networkHosts` 与 archive update 主机的排序去重并集。
     pub fn network_hosts(&self) -> Vec<String> {
         let mut hosts: Vec<String> = self
-            .contributes
+            .main
             .iter()
-            .flat_map(|c| c.views.iter())
-            .filter_map(|v| v.desktop.as_ref())
-            .flat_map(|d| d.network_hosts.iter().cloned())
+            .flat_map(|main| main.image_hosts.iter().cloned())
+            .chain(
+                self.contributes
+                    .iter()
+                    .flat_map(|c| c.views.iter())
+                    .filter_map(|v| v.desktop.as_ref())
+                    .flat_map(|d| d.network_hosts.iter().cloned()),
+            )
             .chain(
                 self.contributes
                     .iter()
@@ -905,7 +1046,19 @@ fn validate_main(m: &PluginManifest) -> Result<(), PluginError> {
         }
     }
     if main.background && !m.has_permission(PERMISSION_BACKGROUND) {
-        return manifest_err("main.background 为 true 时 permissions 必须包含 background".into());
+        return manifest_err("main.background requires the background permission".to_owned());
+    }
+    if main.image_hosts.len() > NETWORK_HOSTS_MAX {
+        return manifest_err(format!("main.imageHosts 至多 {NETWORK_HOSTS_MAX} 项"));
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for host in &main.image_hosts {
+        if !is_valid_network_host(host) {
+            return manifest_err(format!("main.imageHosts '{host}' 非法"));
+        }
+        if !seen.insert(host.as_str()) {
+            return manifest_err(format!("main.imageHosts '{host}' 重复"));
+        }
     }
     Ok(())
 }
@@ -1427,6 +1580,7 @@ pub fn validate_setting_field(f: &SettingField) -> Result<(), PluginError> {
             f.key
         ));
     }
+    super::setting_localization::validate(f)?;
 
     // number default 必须能解析为数字，且落在 min/max 闭区间。
     if t == SettingType::Number
@@ -1513,10 +1667,7 @@ pub fn is_safe_relative_path(p: &str) -> bool {
         }
     }
     // 禁控制字符。
-    if p.chars().any(|c| c.is_control()) {
-        return false;
-    }
-    true
+    !p.chars().any(char::is_control)
 }
 
 /// URL glob 匹配：`*` 是唯一通配符，按 `*` 分段顺序子串匹配（首段前缀锚定、尾段后缀
@@ -1577,7 +1728,7 @@ fn glob_segments(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::PluginManifest;
+    use super::{PluginManifest, mentions_credential};
 
     fn parse_ok(json: &str) -> PluginManifest {
         PluginManifest::parse(json.as_bytes()).expect("parse")
@@ -1845,6 +1996,133 @@ mod tests {
                 "settings":[{"key":"q","title":"Q","type":"string","helperLabel":"复制"}]}"#,
         );
         assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn setting_sync_defaults_to_credential_heuristic_and_never_covers_secret_widgets() {
+        let m = parse_ok(
+            r#"{"identity":"a@b","name":"N","version":"1.0.0","settings":[
+                {"key":"plain","title":"P","type":"string"},
+                {"key":"area","title":"A","type":"string","widget":"textarea"},
+                {"key":"opt_out","title":"O","type":"string","sync":false},
+                {"key":"opt_in","title":"I","type":"string","sync":true},
+                {"key":"secret","title":"S","type":"string","widget":"password"},
+                {"key":"secret_opt_in","title":"S2","type":"string","widget":"password","sync":true},
+                {"key":"dir","title":"D","type":"string","widget":"folder"},
+                {"key":"toggle","title":"T","type":"boolean"},
+                {"key":"toggle_off","title":"T2","type":"boolean","sync":false},
+                {"key":"cookieJar","title":"Jar","type":"string","widget":"textarea"},
+                {"key":"hdr","title":"Bearer Token","type":"string"},
+                {"key":"x","title":"API-Key","type":"string","helperScript":"copy(1)"},
+                {"key":"MY_AUTH","title":"M","type":"string"},
+                {"key":"cookie_opt_in","title":"C","type":"string","sync":true}
+            ]}"#,
+        );
+        assert!(m.validate().is_ok());
+        let synced: Vec<(&str, bool)> = m
+            .settings
+            .iter()
+            .map(|field| (field.key.as_str(), field.is_synced()))
+            .collect();
+        assert_eq!(
+            synced,
+            [
+                ("plain", true),
+                ("area", true),
+                ("opt_out", false),
+                ("opt_in", true),
+                ("secret", false),
+                ("secret_opt_in", false),
+                ("dir", false),
+                ("toggle", true),
+                ("toggle_off", false),
+                ("cookieJar", false),
+                ("hdr", false),
+                ("x", false),
+                ("MY_AUTH", false),
+                ("cookie_opt_in", true),
+            ]
+        );
+        // 缺省 `sync` 不写回 manifest 序列化；显式 false 保留。
+        let wire = serde_json::to_value(&m.settings).expect("serialize");
+        assert!(wire[0].get("sync").is_none());
+        assert_eq!(wire[2]["sync"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn credential_heuristic_matches_whole_words_only() {
+        for text in [
+            "author",
+            "Author name",
+            "authorName",
+            "tokenizer",
+            "sessional",
+            "cookiecutter",
+            "secretary",
+            "passport",
+            "Keyword",
+        ] {
+            assert!(!mentions_credential(text), "{text}");
+        }
+        for text in [
+            "auth",
+            "MY_AUTH",
+            "authToken",
+            "Authorization",
+            "apiKey",
+            "API_KEY",
+            "APIKey",
+            "pass_key",
+            "sessionId",
+            "cookies",
+            "SESSDATA cookie",
+            "access-key",
+            "登录密码",
+            "访问令牌",
+            "user credentials",
+        ] {
+            assert!(mentions_credential(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn bundled_ytdlp_cookie_fields_are_not_synced_but_plain_fields_are() {
+        let bytes = include_bytes!("../../../../examples/plugins/ytdlp/manifest.json");
+        let m = PluginManifest::parse(bytes).expect("ytdlp manifest");
+        let synced = |key: &str| {
+            m.settings
+                .iter()
+                .find(|field| field.key == key)
+                .map(super::SettingField::is_synced)
+        };
+        for key in [
+            "cookiesYoutube",
+            "cookiesBilibili",
+            "cookiesNiconico",
+            "cookiesTwitch",
+            "cookiesVimeo",
+            "cookiesGeneric",
+        ] {
+            assert_eq!(synced(key), Some(false), "{key}");
+        }
+        for key in [
+            "preferMp4",
+            "playlistItem",
+            "jsRuntime",
+            "extraArgs",
+            "verbose",
+        ] {
+            assert_eq!(synced(key), Some(true), "{key}");
+        }
+    }
+
+    #[test]
+    fn setting_sync_must_be_boolean() {
+        let error = PluginManifest::parse(
+            br#"{"identity":"a@b","name":"N","version":"1.0.0",
+                "settings":[{"key":"q","title":"Q","type":"string","sync":"no"}]}"#,
+        );
+        assert!(error.is_err());
     }
 
     #[test]

@@ -41,6 +41,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
+mod file_layout;
 mod multipath;
 mod request_path;
 mod splice_audit;
@@ -50,8 +51,8 @@ use request_path::RequestPath;
 use crate::cdn::NodePool;
 use crate::db::Db;
 use crate::downloader::{
-    DownloadError, ProgressUpdate, SegmentProgressInfo, is_disk_full, is_range_not_satisfiable,
-    is_server_rejection,
+    DownloadError, ProgressUpdate, RangeRejection, SegmentProgressInfo, is_disk_full,
+    is_range_not_satisfiable, is_server_rejection,
 };
 use crate::events::{EngineEvent, EventSink};
 use crate::logger::{log_info, log_warn};
@@ -515,9 +516,9 @@ const RANGE_VERDICT_UNKNOWN: u8 = 0;
 const RANGE_VERDICT_SUPPORTED: u8 = 1;
 const RANGE_VERDICT_UNSUPPORTED: u8 = 2;
 
-/// 「全员被拒 + 瞬时 200 家族」归一为 RangeNotSupported（触发清盘单流回退）
-/// 时允许丢弃的已下字节上限。低于此值：一次性下完的收益 > 重下代价；高于
-/// 此值：保留 fail-loud + 数据，用户 resume 重新 probe 后仍可多段续传。
+/// Below this threshold the existing fallback can discard the partial file.
+/// A deeper checkpoint is kept until a full-stream replacement is verified.
+/// This never classifies HTTP connection/rate-limit rejections as ignored Range.
 const RANGE_FAMILY_DISCARD_MAX: i64 = 8 * 1024 * 1024;
 
 /// 扩容有效判据：扩容后窗口吞吐 >= 扩容前吞吐 × 此系数才继续扩容，
@@ -969,7 +970,7 @@ fn segment_retry_budget(
 /// 回队列重派这么多次；再失败按原语义上抛（整任务失败交由自动重试）。
 const SEGMENT_TRANSIENT_REQUEUE_MAX: u32 = 3;
 
-/// 全员 429 后单连接复活的次数上限（每次退避 = 基数 × 第几次：5s / 10s / 15s）。
+/// 所有分段连接被限流后，以单连接续传的退避预算（5s / 10s / 15s）。
 const ALL_REJECTED_REVIVE_MAX: u32 = 3;
 const ALL_REJECTED_REVIVE_BASE_DELAY: Duration = Duration::from_secs(5);
 
@@ -1403,6 +1404,7 @@ fn sampled_http_runtime(
             .collect(),
         // 来源累计由持有节点池的调用方按需回填；这里不做归因。
         source_bytes: None,
+        hls_fragments: None,
     };
     (snapshot, runtime)
 }
@@ -1453,9 +1455,8 @@ async fn flush_source_bytes(
 
 /// 本次 coordinator generation 中仍在读取 body 的已验证响应数。
 ///
-/// `total_downloaded` 与 Completed 段都包含恢复前的历史进度，不能证明“当前这批
-/// 连接里仍有请求成功”。域名连接上限只有在 403/429 与另一个已通过 Range、
-/// validator、大小和编码校验的存活响应并存时才可学习。
+/// 历史进度或已完成响应不能证明当前并发中仍有请求成功。学习域名上限时，
+/// 403/429 必须与另一个已通过 Range、validator、大小和编码校验的存活响应并存。
 #[derive(Default)]
 struct GenerationEvidence {
     tracker: TransferTracker,
@@ -1667,6 +1668,19 @@ pub async fn run_coordinated_download(
         initial_segment_count
     };
 
+    // 落盘布局：非稀疏文件系统（FAT32 / exFAT SD 卡等）上整文件预分配与高偏移
+    // 起写都要同步写零，起步延迟随文件大小线性增长（#974）。须先于建段：布局
+    // 决定新建段数与续传完整性判据。
+    let file_layout = file_layout::detect(dest, total_bytes as u64).await?;
+    if !file_layout.preallocates() {
+        log_info!(
+            "[coordinator] task {} 目标文件系统延伸需写零：不预分配，贴近 EOF 推进写入（窗口 {} 字节）",
+            task_id,
+            file_layout::FRONTIER_WINDOW_BYTES
+        );
+    }
+    let rebuild_plan_count = file_layout.fresh_plan_count(initial_segment_count);
+
     // ----- 0.5 夺取段行布局属主权 --------------------------------------------
     // 必须先于 load_segments/建行：从这一刻起，旧 spawn 迟到的段进度写入
     // （update_segment_progress_bounded 的 epoch 存在性守卫）全类失效——
@@ -1688,10 +1702,13 @@ pub async fn run_coordinated_download(
         // worker（IDM 式先单流后升级）；若不支持，这个段本身就覆盖整个
         // 文件，plain GET 流一路下完——**不存在**"预切段在吸收合并落地前
         // 被旧预算截断"的竞速（预算从一开始就是全文件）。
+        //
+        // GrowOnWrite 布局同样只建一个段，原因不同：均匀分段的高偏移起点会立即
+        // 触发大范围零填充，改由拆分逐个贴近前沿放出连接。
         let plan_count = if size_is_estimate {
             1
         } else {
-            initial_segment_count
+            rebuild_plan_count
         };
         let (fresh, db_segs) = build_fresh_segments(plan_count, total_bytes);
         segments = fresh;
@@ -1824,10 +1841,10 @@ pub async fn run_coordinated_download(
                     threshold
                 );
                 db.delete_segments(task_id).await?;
-                let (fresh, db_segs) = build_fresh_segments(initial_segment_count, total_bytes);
+                let (fresh, db_segs) = build_fresh_segments(rebuild_plan_count, total_bytes);
                 segments = fresh;
                 db.insert_segments(task_id, &db_segs).await?;
-                next_index = initial_segment_count;
+                next_index = rebuild_plan_count;
                 if scope.owns_task_total {
                     db.update_task_total_bytes(task_id, total_bytes).await?;
                 }
@@ -1863,10 +1880,10 @@ pub async fn run_coordinated_download(
         // size changed so db_total > total_bytes above).
         // Safest recovery: wipe segments and start fresh.
         db.delete_segments(task_id).await?;
-        let (fresh, db_segs) = build_fresh_segments(initial_segment_count, total_bytes);
+        let (fresh, db_segs) = build_fresh_segments(rebuild_plan_count, total_bytes);
         segments = fresh;
         db.insert_segments(task_id, &db_segs).await?;
-        next_index = initial_segment_count;
+        next_index = rebuild_plan_count;
         // update_task_total_bytes may have set tasks.total_bytes to db_total earlier
         // (db_total <= total_bytes path).  After a fresh reset the canonical size is
         // total_bytes (from probe), so re-sync.
@@ -1893,6 +1910,9 @@ pub async fn run_coordinated_download(
     // 文件存在，则上一会话必然已执行过预分配（预分配先于任何 worker 写入），
     // 故 file_len 本应 >= effective_total_bytes；若更短即为外部损坏，重置是安全的，
     // 且因合规续传文件恒 >= effective_total_bytes 而不会误伤。
+    //
+    // GrowOnWrite 布局不预分配，合规文件只保证覆盖已落库的最高写入位置
+    // （durable 水位只在 fsync 覆盖后推进），判据随之换成该高水位。
     {
         let db_downloaded: i64 = segments.values().map(|s| s.downloaded_bytes).sum();
         let file_len = match tokio::fs::metadata(dest).await {
@@ -1900,17 +1920,22 @@ pub async fn run_coordinated_download(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(error.into()),
         };
-        // 与 effective_total_bytes 比较（而非更弱的 db_downloaded）：预分配后合规
+        let required_len = if file_layout.preallocates() {
+            effective_total_bytes
+        } else {
+            written_high_water(&segments)
+        };
+        // 与 required_len 比较（而非更弱的 db_downloaded）：预分配后合规
         // 续传文件长度恒 >= effective_total_bytes，低于即为外部截断/删除。
         if db_downloaded > 0
-            && (file_len == 0 || file_len < db_downloaded || file_len < effective_total_bytes)
+            && (file_len == 0 || file_len < db_downloaded || file_len < required_len)
         {
             log_info!(
                 "[coordinator] task {} file integrity mismatch: file_len={}, db_downloaded={}, expected>={}. Resetting.",
                 task_id,
                 file_len,
                 db_downloaded,
-                effective_total_bytes
+                required_len
             );
             for seg in segments.values_mut() {
                 seg.downloaded_bytes = 0;
@@ -1938,8 +1963,12 @@ pub async fn run_coordinated_download(
     // ----- 2. Pre-allocate file to full size --------------------------------
     // 平台策略（fallocate / SetFileInformationByHandle / set_len 回退）见
     // preallocate_file_len——就地扩容（TrueSizeLarger）复用同一助手延长文件。
+    // GrowOnWrite 布局跳过：文件随写入增长（见 file_layout 模块文档）。
     truncate_stale_tail(dest, effective_total_bytes as u64).await?;
-    preallocate_file_len(dest, effective_total_bytes as u64, &temp_file_guard).await?;
+    if file_layout.preallocates() {
+        preallocate_file_len(dest, effective_total_bytes as u64, &temp_file_guard).await?;
+    }
+    let split_window = file_layout.split_window();
 
     // ----- 3. Shared state for progress reporting ---------------------------
     let total_downloaded = Arc::new(AtomicI64::new(
@@ -2290,9 +2319,12 @@ pub async fn run_coordinated_download(
     // 是越界证据而非连接压力：回退到它，不计拒绝、不写域名缓存，本任务不再解封。
     let mut uncap_floor: Option<usize> = None;
     let mut uncap_disabled = false;
-    // 全员 429 后的单连接复活：到点由 ramp tick 派一个 worker 续传 Pending 段。
+    // 403 也可能是权限/签名错误，只有本次运行中的并发拒绝才允许退避续传。
+    let mut confirmed_parallel_pressure = false;
     let mut revive_at: Option<Instant> = None;
     let mut revives_used: u32 = 0;
+    // 无并发证据的 429 只在退避及首个已验证响应之前临时串行。
+    let mut probing_after_429 = false;
     // 上个 ramp tick 刚扩容，本 tick 用窗口吞吐评估扩容效果。
     let mut awaiting_ramp_eval = false;
     // 当前 awaiting 是否为软冻结 +1 试探窗（非倍增）。试探失败不写域名缓存。
@@ -2356,6 +2388,13 @@ pub async fn run_coordinated_download(
                     Some(WorkerEvent::Done { worker_id, seg_index, downloaded_bytes }) => {
                         if open_ended_streaming == Some(seg_index) {
                             open_ended_streaming = None;
+                        }
+                        if probing_after_429
+                            && range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_SUPPORTED
+                        {
+                            probing_after_429 = false;
+                            serial_mode = false;
+                            ramp_interval.reset_immediately();
                         }
                         // Mark segment completed in our authoritative map.
                         // 合并竞态兜底：开放式首段被 merge 扩容的瞬间，worker 可能
@@ -2465,7 +2504,7 @@ pub async fn run_coordinated_download(
                                 &mut next_index,
                                 effective_total_bytes,
                                 current_min_split,
-                                split_cost(&request_path, conn_bps_hint),
+                                split_cost(&request_path, conn_bps_hint, split_window),
                             )
                         };
 
@@ -2564,8 +2603,14 @@ pub async fn run_coordinated_download(
                                 }
                                 // 物理扩容临时文件（逻辑 EOF + 尽量物理分配）。
                                 // 失败（如 ENOSPC）是致命错误：停 workers 上报。
-                                if let Err(e) =
-                                    preallocate_file_len(dest, reported_total as u64, &temp_file_guard).await
+                                // GrowOnWrite 布局不扩容：尾段写入时文件自然增长。
+                                if file_layout.preallocates()
+                                    && let Err(e) = preallocate_file_len(
+                                        dest,
+                                        reported_total as u64,
+                                        &temp_file_guard,
+                                    )
+                                    .await
                                 {
                                     log_info!(
                                         "[coordinator] task {} 就地扩容预分配失败: {}",
@@ -2681,7 +2726,7 @@ pub async fn run_coordinated_download(
                                     &mut next_index,
                                     effective_total_bytes,
                                     current_min_split,
-                                    split_cost(&request_path, conn_bps_hint),
+                                    split_cost(&request_path, conn_bps_hint, split_window),
                                 )
                             };
                             if let Some(next) = next_work {
@@ -2770,7 +2815,7 @@ pub async fn run_coordinated_download(
                                     &mut next_index,
                                     effective_total_bytes,
                                     current_min_split,
-                                    split_cost(&request_path, conn_bps_hint),
+                                    split_cost(&request_path, conn_bps_hint, split_window),
                                 )
                             };
                             if let Some(next) = next_work {
@@ -2890,21 +2935,26 @@ pub async fn run_coordinated_download(
                         let server_rejection = is_server_rejection(&error);
                         // 400 可参与当前任务降级，但语义宽泛，永不写域名连接缓存。
                         let conn_rejection = server_rejection || is_http_400(&error);
-                        // ---- 全员 429 后单连接复活 ----
-                        // 最后一条在途连接也被 429（按 IP 的请求速率 / 并发窗口），但已有
-                        // 进度：限流窗口过去后单连接通常就能继续（USTC 实测全员 429 后
-                        // 单连接 100 MB/s）。退避后由 ramp tick 派一个 worker 续传，而不是
-                        // 立刻失败——那会让 manager 隔 5s 从头爬坡重来。复活次数有上限，
-                        // 用完仍被拒才走下方原有的致命出口。
-                        if is_http_429(&error)
-                            && any_data
-                            && !other_in_flight
+                        if server_rejection && other_in_flight {
+                            confirmed_parallel_pressure |= generation_evidence.has_active_response();
+                        }
+                        // 429 是明确的限流信号，首个分段尚未写入时也可退避。403
+                        // 仅在本次运行曾出现并发拒绝时试单连接；历史进度不是证据。
+                        let rate_limited = is_http_429(&error);
+                        let may_recover = rate_limited || (server_rejection && confirmed_parallel_pressure);
+                        if may_recover && !other_in_flight
+                            && range_verdict.load(Ordering::Relaxed) != RANGE_VERDICT_UNSUPPORTED
                             && revives_used < ALL_REJECTED_REVIVE_MAX
                         {
                             revives_used += 1;
                             let delay = ALL_REJECTED_REVIVE_BASE_DELAY * revives_used;
+                            probing_after_429 |= rate_limited && !serial_mode && !confirmed_parallel_pressure;
                             serial_mode = true;
-                            freeze = FreezeState::Hard;
+                            if !probing_after_429 {
+                                worker_cap = 1;
+                                allowed_workers = 1;
+                                freeze = FreezeState::Hard;
+                            }
                             awaiting_ramp_eval = false;
                             probe_window = false;
                             if let Some(seg) = segments.get_mut(&seg_index) {
@@ -2916,7 +2966,7 @@ pub async fn run_coordinated_download(
                             }
                             revive_at = Some(Instant::now() + delay);
                             log_info!(
-                                "[coordinator] task {} seg {} 全部连接被 429，{:?} 后单连接复活（{}/{}）",
+                                "[coordinator] task {} seg {} 被服务器拒绝（{error}），{:?} 后降为单连接续传（{}/{}）",
                                 task_id,
                                 seg_index,
                                 delay,
@@ -2984,6 +3034,9 @@ pub async fn run_coordinated_download(
                                 );
                             } else if !serial_mode && reject_strikes == 1 && alive > 2 {
                                 allowed_workers = (alive / 2).max(1);
+                                if server_rejection {
+                                    worker_cap = allowed_workers;
+                                }
                                 reject_quota = allowed_workers;
                                 log_info!(
                                     "[adaptive] task {} ramp down: {} -> {}, reason={}, \
@@ -3011,6 +3064,8 @@ pub async fn run_coordinated_download(
                                     reason
                                 );
                                 serial_mode = true;
+                                worker_cap = 1;
+                                allowed_workers = 1;
                                 // 同上：只凭历史 Completed 段或其它尚未收到响应的
                                 // Active 请求，不能把整个域名投毒成 24h 单连接。
                                 if generation_evidence.can_learn_conn_cap(server_rejection) {
@@ -3044,35 +3099,32 @@ pub async fn run_coordinated_download(
                                 *slot = None;
                             }
 
-                            // 安全检查：如果所有 worker 都已退休且无活跃分段，
-                            // 说明服务器甚至拒绝单连接 → 多段路线无法继续。
+                            // 无存活 worker 时，无进度或浅进度的 Range 拒绝仍可清盘回退。
+                            // 深断点上的 403/429/400 可能是配额、并发或请求限制；
+                            // 清盘不会解除限制，只会丢掉可续传的数据。
+                            // 只有 200 明确表示服务器忽略 Range，才另存一份普通 GET，
+                            // 在校验并保存成功前不碰原断点。
                             let any_alive = worker_assign_txs.iter().any(|tx| tx.is_some())
                                 || segments.values().any(|s| s.state == SegState::Active);
                             if !any_alive && !all_done(&segments) {
-                                // 归一为 RangeNotSupported 上抛（run_download_inner
-                                // 捕获后清盘回退单流 plain GET）的两种情形：
-                                //   • any_data==0：从未有任何段拿到过 206/写入数据，
-                                //     磁盘无可保留进度。Range 敌对的配额型端点
-                                //     （fnOS multiple-download 对带 Range 的请求回
-                                //     400，仅裸 GET 可用）唯一能下完的方式。
-                                //   • 触发错误本身是 RangeNotSupported（瞬时 200
-                                //     家族且重试打满）**且已下进度可忽略**（<
-                                //     RANGE_FAMILY_DISCARD_MAX）：服务器持续对
-                                //     Range 回 200 全量——plain GET 必然可用，丢弃
-                                //     少量已下数据换一次性下完。
-                                // 其余 any_data>0 的失败保留致命错误（fail-loud +
-                                // 数据保留）：403/429/400 是配额/并发问题，清盘重下
-                                // 反丢进度；深进度大文件即便是 200 家族也绝不清盘
-                                // ——resume 重新 probe 后仍有机会多段续传，无条件
-                                // 清盘会把 90% 进度的 4GB 文件整个重下。
                                 let downloaded = total_downloaded.load(Ordering::Relaxed);
                                 let range_family =
                                     matches!(error, DownloadError::RangeNotSupported(_));
                                 let discard_ok = downloaded < RANGE_FAMILY_DISCARD_MAX;
-                                final_error = Some(if !any_data || (range_family && discard_ok) {
-                                    DownloadError::RangeNotSupported(format!(
-                                        "every connection rejected ({error})"
+                                let ignored_range = matches!(
+                                    &error,
+                                    DownloadError::RangeNotSupported(RangeRejection::Http(
+                                        reqwest::StatusCode::OK
                                     ))
+                                );
+                                final_error = Some(if !any_data || (range_family && discard_ok) {
+                                    DownloadError::RangeNotSupported(RangeRejection::Other(
+                                        format!("every connection rejected ({error})"),
+                                    ))
+                                } else if ignored_range {
+                                    DownloadError::RangeResumeRejected {
+                                        total_bytes: effective_total_bytes,
+                                    }
                                 } else {
                                     DownloadError::Other(format!(
                                         "服务器拒绝所有下载连接（包括单连接），无法继续下载：{error}"
@@ -3100,13 +3152,16 @@ pub async fn run_coordinated_download(
                                 *tx = None;
                             }
                             if final_error.is_none() {
-                                // 连接级拒绝（400/403/429）且从未下到任何字节：与上方
-                                // "全员被拒"出口同理，归一为 RangeNotSupported 触发
-                                // 单流 plain GET 回退（16 连接同时被拒时，最后一个失败
-                                // 事件看到的其余段全是 Pending，走的是本分支而非上方）。
-                                final_error = Some(if conn_rejection && !any_data {
-                                    DownloadError::RangeNotSupported(format!(
-                                        "every connection rejected, no byte ever served: {error}"
+                                // 已验证 Range 请求持续被限流时保留零进度裸 GET 回退；
+                                // 未验证的裸 GET 已经耗尽退避，不再发同一个请求。
+                                let tried_range =
+                                    range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_SUPPORTED;
+                                final_error = Some(if conn_rejection
+                                    && !any_data
+                                    && (!may_recover || (rate_limited && tried_range))
+                                {
+                                    DownloadError::RangeNotSupported(RangeRejection::Other(
+                                        format!("every connection rejected, no byte ever served: {error}"),
                                     ))
                                 } else {
                                     error
@@ -3157,7 +3212,7 @@ pub async fn run_coordinated_download(
                                 &mut next_index,
                                 effective_total_bytes,
                                 current_min_split,
-                                split_cost(&request_path, conn_bps_hint),
+                                split_cost(&request_path, conn_bps_hint, split_window),
                             )
                         };
                         if let Some(next) = next_work {
@@ -3269,7 +3324,7 @@ pub async fn run_coordinated_download(
                         &mut segments,
                         &mut next_index,
                         current_min_split,
-                        split_cost(&request_path, conn_bps_hint),
+                        split_cost(&request_path, conn_bps_hint, split_window),
                     )
                     .or_else(|| {
                         if current_min_split > TAIL_MIN_SPLIT_BYTES {
@@ -3289,7 +3344,7 @@ pub async fn run_coordinated_download(
                                     &mut segments,
                                     &mut next_index,
                                     TAIL_MIN_SPLIT_BYTES,
-                                    split_cost(&request_path, conn_bps_hint),
+                                    split_cost(&request_path, conn_bps_hint, split_window),
                                 )
                             } else {
                                 None
@@ -3338,31 +3393,31 @@ pub async fn run_coordinated_download(
                     }
                 }
                 let mut alive = worker_assign_txs.iter().filter(|t| t.is_some()).count();
+                if probing_after_429 && revive_at.is_none()
+                    && generation_evidence.has_active_response()
+                    && range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_SUPPORTED
+                {
+                    probing_after_429 = false;
+                    serial_mode = false;
+                }
 
-                // 全员 429 复活：退避到点、无存活 worker 时派一个 worker 领 Pending 段。
+                // 退避到点且无在途连接，只派一个 worker 从已有分段的偏移续传。
                 if let Some(at) = revive_at
                     && now >= at
                 {
                     revive_at = None;
                     sync_downloaded_from_shared(&mut segments, &seg_states);
                     if alive == 0
-                        && let Some(next) = find_next_work(
-                            &mut segments,
-                            &mut next_index,
-                            effective_total_bytes,
-                            current_min_split,
-                            split_cost(&request_path, conn_bps_hint),
-                        )
+                        && let Some(mut next) = find_next_pending_only(&mut segments)
                     {
                         let new_seg_idx = next.assignment.seg_index;
-                        if let Err(error) = persist_segment_change(
-                            db, task_id, &segments,
-                            new_seg_idx, next.split_parent,
-                        ).await {
-                            worker_cancel.cancel();
-                            for tx in &mut worker_assign_txs { *tx = None; }
-                            final_error = Some(error);
-                            break 'coordinator;
+                        // 还未裁决 Range 能力的首枪限流：重试同样的 plain GET，
+                        // 不能在未验证的端点上改发有界 Range。
+                        let plain_start = next.assignment.actual_start == 0
+                            && range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_UNKNOWN;
+                        if plain_start {
+                            next.assignment.no_range = true;
+                            next.assignment.open_ended = true;
                         }
                         rebuild_seg_states(&segments, &seg_states);
                         let worker_id = worker_assign_txs.len();
@@ -3374,6 +3429,9 @@ pub async fn run_coordinated_download(
                         } else {
                             worker_assign_txs.push(Some(assign_tx));
                             worker_handles.push(Some(handle));
+                            if plain_start {
+                                open_ended_streaming = Some(new_seg_idx);
+                            }
                             alive += 1;
                             log_info!(
                                 "[coordinator] task {} 单连接复活：seg {}",
@@ -3399,7 +3457,7 @@ pub async fn run_coordinated_download(
                                 &mut next_index,
                                 effective_total_bytes,
                                 current_min_split,
-                                split_cost(&request_path, conn_bps_hint),
+                                split_cost(&request_path, conn_bps_hint, split_window),
                             ) else {
                                 break;
                             };
@@ -3492,6 +3550,7 @@ pub async fn run_coordinated_download(
                         sampling: !limiter_throttled,
                         may_reroute: range_ok_now
                             && !serial_mode
+                            && reject_quota == usize::MAX
                             && !limiter_throttled
                             && !conn_sensitive.load(Ordering::Relaxed)
                             && !reconnect_hostile.load(Ordering::Relaxed),
@@ -3512,7 +3571,7 @@ pub async fn run_coordinated_download(
                         &mut segments,
                         &mut next_index,
                         2 * crate::path_scheduler::EXPLORE_MIN_PIECE,
-                        split_cost(&request_path, conn_bps_hint),
+                        split_cost(&request_path, conn_bps_hint, split_window),
                     )
                 {
                     let new_seg_idx = next.assignment.seg_index;
@@ -3818,7 +3877,7 @@ pub async fn run_coordinated_download(
                                 &mut next_index,
                                 effective_total_bytes,
                                 current_min_split,
-                                split_cost(&request_path, conn_bps_hint),
+                                split_cost(&request_path, conn_bps_hint, split_window),
                             ) else {
                                 break;
                             };
@@ -4185,6 +4244,7 @@ pub async fn run_coordinated_download(
     let hint_scale = beneficial_hint_scale(proven_scale, beneficial_scale);
     if hint_scale > RAMP_INITIAL_WORKERS
         && reject_strikes == 0
+        && revives_used == 0
         && !serial_mode
         && !conn_sensitive.load(Ordering::Relaxed)
         && !multipath.alternates_used(&nodes)
@@ -4427,6 +4487,17 @@ fn build_fresh_segments(count: i32, total_bytes: i64) -> FreshSegments {
 // Segment coverage validation
 // ---------------------------------------------------------------------------
 
+/// 已记账写入的最高文件偏移（不含）：各段 `start + downloaded` 的最大值。
+/// GrowOnWrite 布局下合规续传文件至少有这么长。
+fn written_high_water(segments: &BTreeMap<i32, LiveSegment>) -> i64 {
+    segments
+        .values()
+        .filter(|s| s.downloaded_bytes > 0)
+        .map(|s| s.start_byte + s.downloaded_bytes)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Verify that segment ranges cover `[0, total_bytes-1]` with no gaps/overlaps.
 fn validate_coverage(
     segments: &BTreeMap<i32, LiveSegment>,
@@ -4600,12 +4671,20 @@ struct SplitCost {
     /// 逐段速率尚无样本（首个完整采样窗之前、短任务全程）时的单连接速率估计：
     /// 近期总吞吐 / 在传分段数。
     conn_bps: Option<f64>,
+    /// 持有者保留量上限（[`file_layout::FileLayout::split_window`]）：随写增长的文件上，帮手
+    /// 必须紧贴持有者起写，否则高偏移首写会零填充整个间隙。`None` = 不限。
+    max_keep: Option<i64>,
 }
 
-fn split_cost(request_path: &RequestPath, conn_bps: Option<f64>) -> SplitCost {
+fn split_cost(
+    request_path: &RequestPath,
+    conn_bps: Option<f64>,
+    max_keep: Option<i64>,
+) -> SplitCost {
     SplitCost {
         setup_secs: request_path.setup_secs(),
         conn_bps,
+        max_keep,
     }
 }
 
@@ -4614,7 +4693,8 @@ fn split_cost(request_path: &RequestPath, conn_bps: Option<f64>) -> SplitCost {
 /// 最多），按持有者与帮手（当前最快连接）的速率比例切分剩余区间使双方同时
 /// 完成（DEMS 均衡完成；速率未知时为中点），并计入帮手的请求建立耗时：持有者
 /// 在帮手收到首字节前就能下完时不拆（见
-/// [`crate::path_scheduler::split_keep_with_setup`]）。返回
+/// [`crate::path_scheduler::split_keep_with_setup`]），保留量再受
+/// `cost.max_keep` 封顶。返回
 /// `(段索引, 当前位置, 剩余字节, 拆分点)`；无可拆段或拆分点非法 → `None`。
 fn plan_split(
     segments: &BTreeMap<i32, LiveSegment>,
@@ -4657,6 +4737,7 @@ fn plan_split(
         helper_bps,
         cost.setup_secs,
     )?;
+    let keep = cost.max_keep.map_or(keep, |window| keep.min(window));
     let split_point = current_pos + keep;
     // Validate: split_point must be within (current_pos, end_byte].
     // This guarantees both halves are non-empty.
@@ -5150,6 +5231,10 @@ fn spawn_worker(
                 cancel: seg_cancel.clone(),
             });
             let seg_started = Instant::now();
+            // CDN 加速网络：SYS 租约记录本次实际连接的对端（未开启采样时不分配）。
+            let sys_peer = nodes
+                .sys_sampling()
+                .then(|| StdMutex::new(None::<crate::cdn::node_pool::SysPeer>));
 
             let result = do_segment_with_retry(
                 &task_id,
@@ -5171,6 +5256,7 @@ fn spawn_worker(
                 ),
                 !lease.is_attributable(),
                 lease.client(),
+                sys_peer.as_ref(),
                 &seg_cancel,
                 &conn_sensitive,
                 &reconnect_hostile,
@@ -5216,7 +5302,19 @@ fn spawn_worker(
             // 健康度回报：成功为未实测的节点提供初值（≥256KB 段），失败降权/踢除。
             // 取消不回报（非节点信号）。归还（并发额度）由 lease Drop 承担。
             match &result {
-                Ok(_) => nodes.report(&lease, transferred, seg_started.elapsed(), Ok(())),
+                Ok(_) => {
+                    nodes.report(&lease, transferred, seg_started.elapsed(), Ok(()));
+                    if let Some(cell) = &sys_peer
+                        && let Ok(peer) = cell.lock()
+                    {
+                        nodes.record_sys_sample(
+                            &lease,
+                            peer.as_ref(),
+                            transferred,
+                            seg_started.elapsed(),
+                        );
+                    }
+                }
                 Err(DownloadError::Cancelled) => {}
                 Err(e) => nodes.report(&lease, 0, seg_started.elapsed(), Err(e)),
             }
@@ -5378,6 +5476,8 @@ async fn do_segment_with_retry(
     fast_release: bool,
     sys_lease: bool,
     client: &Client,
+    // SYS 租约的对端记录格（CDN 加速网络采样开启时为 Some）。
+    sys_peer: Option<&StdMutex<Option<crate::cdn::node_pool::SysPeer>>>,
     cancel: &CancellationToken,
     conn_sensitive: &AtomicBool,
     reconnect_hostile: &AtomicBool,
@@ -5419,6 +5519,7 @@ async fn do_segment_with_retry(
             no_range,
             sys_lease,
             client,
+            sys_peer,
             cancel,
             conn_sensitive,
             reconnect_hostile,
@@ -5523,7 +5624,9 @@ async fn do_segment_with_retry(
                     task_id,
                     seg_idx
                 );
-                return Err(DownloadError::RangeNotSupported(format!("416 ({e})")));
+                return Err(DownloadError::RangeNotSupported(RangeRejection::Other(
+                    format!("416 ({e})"),
+                )));
             }
             Err(e) => {
                 if cancel.is_cancelled() {
@@ -5593,7 +5696,7 @@ async fn do_segment_with_retry(
                 }
                 // 瞬时失败必须留痕：截断/停滞/网络错误此前静默进退避，日志里
                 // 只见"最后一击"（如重连撞 400），无法还原首因（断流 vs 停滞）。
-                log_info!(
+                tracing::debug!(
                     "[segment-retry] task {} seg {} 瞬时失败（第 {}/{} 次重试前）：{}",
                     task_id,
                     seg_idx,
@@ -5645,6 +5748,7 @@ async fn do_segment(
     // 自身的问题，不得学习成任务级 conn_sensitive 或 24h 域名单连接缓存。
     sys_lease: bool,
     client: &Client,
+    sys_peer: Option<&StdMutex<Option<crate::cdn::node_pool::SysPeer>>>,
     cancel: &CancellationToken,
     conn_sensitive: &AtomicBool,
     reconnect_hostile: &AtomicBool,
@@ -5727,10 +5831,13 @@ async fn do_segment(
     } else {
         None
     };
-    // hint 模式跳过了探测，反机器人质询只能在真实请求上首次暴露：换中性 UA 重发
-    // 同一请求（`escape_bot_challenge` 保证每个请求最多重发一次，循环必然收敛）。
+    // hint 模式跳过了探测，反机器人质询 / 浏览器 UA 被拒只能在真实请求上首次暴露：换中性
+    // UA 重发同一请求。`escape_bot_challenge` 对已是中性 UA 的请求不再重发；另设硬上限，
+    // 防止身份被并发改写后对同一请求反复重发、分段永久卡住。
+    const MAX_UA_RESENDS: u8 = 2;
     let mut used = spec.current();
     let mut refreshed = false;
+    let mut ua_resends: u8 = 0;
     let resp = loop {
         // 单 GET 探测保留的首响应（一次性 URL 的唯一一次请求）：首连接直接消费它，不再发请求。
         // 只有零进度的 plain 首连接会取；重试 / 其余分段照常发 Range 请求。
@@ -5789,7 +5896,9 @@ async fn do_segment(
         };
         request_path.record_setup(sent_at.elapsed());
         match spec.escape_bot_challenge(&used, &resp, db, task_id).await {
+            Some(_) if ua_resends >= MAX_UA_RESENDS => break resp,
             Some(neutral) => {
+                ua_resends += 1;
                 drop(resp);
                 used = neutral;
             }
@@ -5811,6 +5920,19 @@ async fn do_segment(
     };
     let resp = resp.error_for_status()?;
     spec.confirm(&used);
+    // 记录 SYS 租约实际连接的 HTTPS 对端（域名取跟随重定向后的最终 URL）。
+    if sys_lease
+        && let Some(cell) = sys_peer
+        && resp.url().scheme() == "https"
+        && let (Some(host), Some(addr)) = (resp.url().domain(), resp.remote_addr())
+        && let Ok(mut slot) = cell.lock()
+    {
+        *slot = Some(crate::cdn::node_pool::SysPeer {
+            host: host.to_owned(),
+            ip: addr.ip(),
+        });
+    }
+    spec.persist_confirmed_ua(&used, db, task_id).await;
     if reuse_redirect && direct.is_none() && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         request_path.learn_redirect(url, resp.url().as_str());
     }
@@ -5914,7 +6036,9 @@ async fn do_segment(
             if sys_lease && total_downloaded.load(Ordering::Relaxed) == 0 {
                 record_single_conn_domain_persist(url, db);
             }
-            return Err(DownloadError::RangeNotSupported(resp.status().to_string()));
+            return Err(DownloadError::RangeNotSupported(RangeRejection::Http(
+                resp.status(),
+            )));
         }
         log_info!(
             "[coordinator] task {} seg {} 开放式首段收到 200 全量流（{}），\
@@ -6009,7 +6133,7 @@ async fn do_segment(
             )));
         }
         generation_evidence.note_lm_drift_tolerated();
-        log_warn!(
+        tracing::debug!(
             "[coordinator] task {} seg {} Last-Modified 跨 CDN edge 不同（probe=\"{}\" 本段=\"{}\"）\
              但 Content-Range 总大小（{:?}，已知 {}）与请求起点（{:?}，请求 {}）均一致，\
              判定为时钟/格式差异，继续该段下载",
@@ -8218,6 +8342,7 @@ mod tests {
         let slow_setup = SplitCost {
             setup_secs: 1.2,
             conn_bps: Some(512.0 * 1024.0),
+            max_keep: None,
         };
         let mut segs = BTreeMap::new();
         segs.insert(0, make_seg(0, 0, remaining - 1, 0, SegState::Active));
@@ -8246,6 +8371,42 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    /// 随写增长的文件（exFAT SD 卡，#974）：每次拆分帮手都紧贴持有者一个窗口
+    /// 起写，连续扩容后所有起写点都落在前沿附近，而不是跳到剩余区间中点
+    /// （高偏移首写会零填充整个间隙）。不限窗口时仍按中点均衡拆分。
+    #[test]
+    fn windowed_split_keeps_helpers_adjacent_to_the_write_frontier() {
+        let total: i64 = 1024 * 1024 * 1024;
+        let window = super::file_layout::FRONTIER_WINDOW_BYTES;
+        let cost = SplitCost {
+            max_keep: Some(window),
+            ..SplitCost::default()
+        };
+        let mut segs = BTreeMap::new();
+        segs.insert(0, make_seg(0, 0, total - 1, 0, SegState::Active));
+        let mut next_idx = 1;
+        for step in 1..=4 {
+            let next = find_next_work(&mut segs, &mut next_idx, total, MIN_SPLIT_BYTES, cost)
+                .expect("tail segment must split");
+            assert_eq!(next.assignment.actual_start, step * window, "split #{step}");
+            assert_eq!(next.assignment.seg_end, total - 1);
+        }
+        validate_coverage(&segs, total).expect("windowed splits keep exact coverage");
+
+        let mut segs = BTreeMap::new();
+        segs.insert(0, make_seg(0, 0, total - 1, 0, SegState::Active));
+        let mut next_idx = 1;
+        let next = find_next_work(
+            &mut segs,
+            &mut next_idx,
+            total,
+            MIN_SPLIT_BYTES,
+            SplitCost::default(),
+        )
+        .expect("split");
+        assert_eq!(next.assignment.actual_start, total / 2);
     }
 
     /// dynamic_min_split_bytes returns expected thresholds at boundary speeds.

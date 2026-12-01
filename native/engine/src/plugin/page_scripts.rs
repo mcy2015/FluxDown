@@ -355,6 +355,13 @@ mod tests {
         (db, dir)
     }
 
+    /// 先关连接池再删目录：Windows 上 sqlite 文件句柄未释放时 `remove_dir_all`
+    /// 会以 os error 32 失败。
+    async fn cleanup(db: &Db, dir: std::path::PathBuf) {
+        db.pool().close().await;
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
     fn decl(id: &str, js: &[&str]) -> PageScriptDecl {
         PageScriptDecl {
             id: id.into(),
@@ -385,7 +392,7 @@ mod tests {
             subscription_provider_ids: Vec::new(),
             resolver_urls: Vec::new(),
             load_status: "Loaded".into(),
-            load_error: String::new(),
+            load_detail: None,
             contributions: ContributesDecl {
                 page_scripts: scripts,
                 ..ContributesDecl::default()
@@ -398,6 +405,8 @@ mod tests {
             consent_pending_hosts: Vec::new(),
             package_revision: 0,
             package_dir: Some(dir.to_string_lossy().into_owned()),
+            source: String::new(),
+            origin: String::new(),
         }
     }
 
@@ -414,7 +423,7 @@ mod tests {
         assert!(result.scripts.is_empty());
         assert!(!result.epoch.is_empty());
         assert!(db.get_config(SEQUENCE_KEY).await.unwrap().is_none());
-        std::fs::remove_dir_all(dir).expect("cleanup");
+        cleanup(&db, dir).await;
     }
 
     #[tokio::test]
@@ -438,7 +447,7 @@ mod tests {
         let ids: Vec<&str> = result.scripts.iter().map(|s| s.identity.as_str()).collect();
         assert_eq!(ids, ["a@acme"]);
         assert_eq!(result.sequence, 1);
-        std::fs::remove_dir_all(root).expect("cleanup");
+        cleanup(&db, root).await;
     }
 
     #[tokio::test]
@@ -495,7 +504,7 @@ mod tests {
         assert_eq!(emptied.sequence, 3);
         assert!(emptied.scripts.is_empty());
         assert_eq!(query(&plugins, &db).await.unwrap().sequence, 3);
-        std::fs::remove_dir_all(root).expect("cleanup");
+        cleanup(&db, root).await;
     }
 
     #[tokio::test]
@@ -505,13 +514,13 @@ mod tests {
         assert_eq!(query(&[], &db).await.unwrap().epoch, first.epoch);
         let (fresh, fresh_dir) = open_db().await;
         assert_ne!(query(&[], &fresh).await.unwrap().epoch, first.epoch);
-        std::fs::remove_dir_all(dir).expect("cleanup");
-        std::fs::remove_dir_all(fresh_dir).expect("cleanup");
+        cleanup(&db, dir).await;
+        cleanup(&fresh, fresh_dir).await;
     }
 
     #[tokio::test]
     async fn source_rejects_scripts_outside_the_index() {
-        let (_db, root) = open_db().await;
+        let (db, root) = open_db().await;
         let dir = root.join("a");
         write(&dir, "x.js", "1;");
         let mut plugins = vec![info("a@acme", &dir, vec![decl("s", &["x.js"])])];
@@ -523,7 +532,7 @@ mod tests {
         plugins[0].consent_pending.clear();
         plugins[0].enabled = false;
         assert!(source(&plugins, "a@acme", "s").await.is_err());
-        std::fs::remove_dir_all(root).expect("cleanup");
+        cleanup(&db, root).await;
     }
 
     #[tokio::test]
@@ -534,6 +543,6 @@ mod tests {
         let plugins = vec![info("a@acme", &dir, vec![decl("s", &["big.js"])])];
         assert!(query(&plugins, &db).await.unwrap().scripts.is_empty());
         assert!(source(&plugins, "a@acme", "s").await.is_err());
-        std::fs::remove_dir_all(root).expect("cleanup");
+        cleanup(&db, root).await;
     }
 }

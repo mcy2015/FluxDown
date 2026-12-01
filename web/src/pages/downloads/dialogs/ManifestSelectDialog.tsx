@@ -1,3 +1,4 @@
+import { useByteFormatter } from '../../../lib/fileSizeUnits'
 // 多文件清单选择 → 建任务组（`daemon.group.create`）。
 // 由新建下载在单条 http(s) 链接经 `daemon.group.resolvePreview` 命中插件清单后打开（嵌套对话框，
 // 取消回到表单，确认建组后由调用方关闭表单）。交互采用下钻导航：
@@ -14,12 +15,14 @@ import { toastRpcError } from '../../../lib/rpcToast'
 import type { MenuEntry } from '../../../ui'
 import { routeBaseDir, routeFollows } from '../../../lib/categoryRoute'
 import { cn } from '../../../lib/cn'
+import { exportTaskInfo, taskInfoHeader } from '../model/actions'
 import { FsPickerDialog } from './FsPickerDialog'
 import {
   buildManifestBreadcrumb,
   buildManifestGroupItems,
   manifestDefaultGroupName,
   manifestDirRowCheckState,
+  manifestExportRows,
   manifestInvertVisibleSelection,
   manifestRowsAt,
   manifestSelectAllVisible,
@@ -41,6 +44,7 @@ export interface ManifestBaseOptions {
   queueId: string
   segments: number
   cookies: string
+  referrer: string
   userAgent: string
   proxyUrl: string
   headers: Record<string, string>
@@ -63,6 +67,7 @@ export function ManifestSelectDialog({
   onCancel: () => void
   onCreated: () => void
 }) {
+  const fmtBytes = useByteFormatter(formatBytes)
   const t = useT()
   const items = preview.items
   const [cwd, setCwd] = useState('')
@@ -70,7 +75,7 @@ export function ManifestSelectDialog({
   const [extFilter, setExtFilter] = useState<Set<string>>(() => new Set())
   const [search, setSearch] = useState('')
   const [sortKey, setSortKey] = useState<ManifestSortKey>('name')
-  const [groupName, setGroupName] = useState(() => manifestDefaultGroupName(preview.name, sourceUrl))
+  const groupName = manifestDefaultGroupName(preview.name, sourceUrl)
   const [saveDir, setSaveDir] = useState(base.saveDir)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
@@ -112,11 +117,12 @@ export function ManifestSelectDialog({
         : saveDir.trim()
       await rpc.daemon.group.create({
         sourceUrl,
-        groupName: groupName.trim() || preview.name || undefined,
+        groupName: groupName || preview.name || undefined,
         saveDir: submittedSaveDir || undefined,
         queueId: queueId || undefined,
         segments: base.segments,
         cookies: base.cookies || undefined,
+        referrer: base.referrer || undefined,
         userAgent: base.userAgent || undefined,
         proxyUrl: base.proxyUrl || undefined,
         extraHeaders: Object.keys(base.headers).length > 0 ? base.headers : undefined,
@@ -153,8 +159,8 @@ export function ManifestSelectDialog({
     stat.count === 0
       ? t('manifestNoSelection')
       : stat.unknownCount > 0
-        ? `${t('manifestSelectedSummary', { count: stat.count, size: formatBytes(stat.size) })} ${t('manifestUnknownSizeNote', { count: stat.unknownCount })}`
-        : t('manifestSelectedSummary', { count: stat.count, size: formatBytes(stat.size) })
+        ? `${t('manifestSelectedSummary', { count: stat.count, size: fmtBytes(stat.size) })} ${t('manifestUnknownSizeNote', { count: stat.unknownCount })}`
+        : t('manifestSelectedSummary', { count: stat.count, size: fmtBytes(stat.size) })
 
   return (
     <>
@@ -164,11 +170,14 @@ export function ManifestSelectDialog({
         size="xl"
         modalLocked={submitting}
         title={t('manifestDialogTitle')}
-        description={`${t('manifestSummary', { count: items.length, size: formatBytes(totalSize) })}${host ? ` · ${host}` : ''}`}
+        description={`${t('manifestSummary', { count: items.length, size: fmtBytes(totalSize) })}${host ? ` · ${host}` : ''}`}
         footer={
           <div className="flex flex-wrap items-center justify-between gap-2">
             <FieldHint className="tabular min-w-0 truncate">{summary}</FieldHint>
             <DialogFooter className="ml-auto flex-wrap">
+              <Button variant="outline" disabled={stat.count === 0 || submitting} onClick={() => exportTaskInfo(manifestExportRows(items, selected), taskInfoHeader(t))}>
+                {t('exportTaskInfoTxt')}
+              </Button>
               <Button variant="outline" className="mobile:hidden" disabled={submitting} onClick={onCancel}>
                 {t('cancel')}
               </Button>
@@ -197,9 +206,6 @@ export function ManifestSelectDialog({
         }
       >
         <div className="flex flex-col gap-3">
-          <FormField label={t('manifestGroupNameTooltip')} htmlFor="manifest-group-name">
-            <Input id="manifest-group-name" value={groupName} onChange={(event) => setGroupName(event.target.value)} placeholder={t('manifestGroupNamePlaceholder')} spellCheck={false} />
-          </FormField>
           <FormField label={t('saveDir')} htmlFor="manifest-save-dir">
             <InputWithAction
               input={<Input id="manifest-save-dir" value={saveDir} onChange={(event) => setSaveDir(event.target.value)} spellCheck={false} />}
@@ -307,7 +313,7 @@ export function ManifestSelectDialog({
                           ))}
                         </span>
                         <span className="tabular shrink-0 text-xs text-muted-foreground">
-                          {t('manifestItemsCount', { count: row.count })} · {row.unknown && row.size === 0 ? t('manifestDirSizeUnknown') : formatBytes(row.size)}
+                          {t('manifestItemsCount', { count: row.count })} · {row.unknown && row.size === 0 ? t('manifestDirSizeUnknown') : fmtBytes(row.size)}
                         </span>
                         <Icon icon={ChevronRight} size="md" className="text-text-tertiary" />
                       </button>
@@ -327,7 +333,7 @@ export function ManifestSelectDialog({
                       <span className="block truncate">{item.name}</span>
                       {showPath && item.path !== '' ? <span className="block truncate text-xs text-text-tertiary">{item.path}</span> : null}
                     </span>
-                    <span className="tabular shrink-0 text-xs text-muted-foreground">{item.size > 0 ? formatBytes(item.size) : t('manifestFileSizeUnknown')}</span>
+                    <span className="tabular shrink-0 text-xs text-muted-foreground">{item.size > 0 ? fmtBytes(item.size) : t('manifestFileSizeUnknown')}</span>
                   </label>
                 )
               })

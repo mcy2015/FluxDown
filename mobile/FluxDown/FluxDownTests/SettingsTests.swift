@@ -157,11 +157,17 @@ struct SettingsRowVisibilityTests {
         #expect(SettingsDownloadRow.visible(in: .retry, loading).isEmpty)
     }
 
+    @Test func siteRequestHeadersRequireSupportFromTheConnectedHost() {
+        #expect(!SettingsDownloadRow.siteRequestHeaders.isVisible(in: context(["max_concurrent_tasks": "5"])))
+        #expect(SettingsDownloadRow.siteRequestHeaders.isVisible(in: context(["site_request_headers": ""])))
+    }
+
     @Test func preferenceRowsAreAlwaysAvailableWithCatalogDefaults() {
         let ctx = context([:])
         #expect(SettingsDownloadRow.rememberLastSaveDir.isVisible(in: ctx))
         #expect(SettingsDownloadRow.silentDownload.isVisible(in: ctx))
         #expect(!ctx.form.bool("download.silent_download"))
+        #expect(ctx.form.bool("download.silent_auto_category")) // 默认开
         #expect(ctx.form.bool("download.notify_on_complete")) // 默认开
     }
 
@@ -178,8 +184,10 @@ struct SettingsRowVisibilityTests {
 
         // 免打扰子开关读偏好 `download.silent_download`（不是 daemon 配置键）。
         let silent = context(["k": "1"], prefs: ["download.silent_download": .bool(true)])
+        #expect(SettingsDownloadRow.silentAutoCategory.isVisible(in: silent))
         #expect(SettingsDownloadRow.silentSkipSelection.isVisible(in: silent))
         let loud = context(["k": "1"], prefs: ["download.silent_download": .bool(false)])
+        #expect(!SettingsDownloadRow.silentAutoCategory.isVisible(in: loud))
         #expect(!SettingsDownloadRow.silentSkipSelection.isVisible(in: loud))
     }
 
@@ -191,16 +199,17 @@ struct SettingsRowVisibilityTests {
 
     /// 与 `crates/settings/tests/fixtures/retention_cases.json` 同一组用例（GPUI / Web / Android 共用语义）。
     @Test func retentionModeFollowsSharedCases() {
-        #expect(SettingsRetention.presets == [0, 1, 7, 30])
+        #expect(SettingsRetention.presets == [0, -1, 1, 7, 30])
         #expect(SettingsRetention.customStart == 14)
         let cases: [(days: Int, flag: Bool, expect: String)] = [
+            (-1, false, "-1"), (-1, true, "-1"),
             (0, false, "0"), (1, false, "1"), (7, false, "7"), (30, false, "30"),
             (14, false, "custom"), (365, false, "custom"), (7, true, "custom"), (0, true, "0"),
         ]
         for c in cases {
             #expect(SettingsRetention.modeID(days: c.days, customFlag: c.flag) == c.expect, "days=\(c.days)")
         }
-        let targets: [(current: Int, expect: Int)] = [(0, 14), (7, 14), (30, 14), (90, 90), (99_999, 3650)]
+        let targets: [(current: Int, expect: Int)] = [(-1, 14), (0, 14), (7, 14), (30, 14), (90, 90), (99_999, 3650)]
         for t in targets {
             #expect(SettingsRetention.customTarget(current: t.current, max: 3650) == t.expect, "current=\(t.current)")
         }
@@ -210,7 +219,7 @@ struct SettingsRowVisibilityTests {
         let row = SettingsDownloadRow.completedRecordRetention
         #expect(row.group == .behavior)
         #expect(row.configKey == "completed_record_retention_days")
-        #expect(!row.item.isSynced)
+        #expect(row.item.isSynced) // 第 2 代：默认同步
         #expect(row.isVisible(in: context(["completed_record_retention_days": "7"])))
         #expect(!row.isVisible(in: context([:])))
     }
@@ -226,7 +235,8 @@ struct SettingsRowVisibilityTests {
     @Test func syncMarkerFollowsTheCatalog() {
         #expect(SettingsDownloadRow.maxConcurrent.item.isSynced)
         #expect(SettingsDownloadRow.rememberLastSaveDir.item.isSynced)
-        #expect(!SettingsDownloadRow.uploadLimit.item.isSynced)
+        #expect(SettingsDownloadRow.uploadLimit.item.isSynced) // 第 2 代：默认同步
+        #expect(!SettingsDownloadRow.silentAutoCategory.item.isSynced)
         #expect(!SettingsDownloadRow.silentSkipSelection.item.isSynced)
         #expect(!SettingsDownloadRow.saveDir.item.isSynced)
     }
@@ -255,6 +265,7 @@ struct SettingsRowVisibilityTests {
         #expect(ids.contains("download.maxConcurrent"))
         #expect(!ids.contains("download.autoMaxConnections")) // 线程数 ≠ 0
         #expect(!ids.contains("download.idleFileScan")) // 本机隐藏
+        #expect(!ids.contains("download.silentAutoCategory")) // 免打扰关
         #expect(!ids.contains("download.silentSkipSelection")) // 免打扰关
     }
 }
@@ -323,20 +334,20 @@ struct ConfigEditorTests {
     // MARK: daemon.config.patch（非同步键）
 
     @Test func debouncesRapidEditsIntoOnePatch() async {
-        let transport = FakeConfigTransport(config: ["upload_limit_bytes": "0"])
+        let transport = FakeConfigTransport(config: ["log_max_size_mb": "10"])
         let editor = makeEditor(transport)
-        editor.set("upload_limit_bytes", "1")
-        editor.set("upload_limit_bytes", "2")
-        editor.set("upload_limit_bytes", "3")
-        #expect(editor.form.value("upload_limit_bytes") == "3") // 乐观值立即可见
+        editor.set("log_max_size_mb", "11")
+        editor.set("log_max_size_mb", "12")
+        editor.set("log_max_size_mb", "13")
+        #expect(editor.form.value("log_max_size_mb") == "13") // 乐观值立即可见
         #expect(transport.patches.isEmpty)
         await editor.settle()
         #expect(transport.patches.count == 1)
-        #expect(transport.patches.first?.values == ["upload_limit_bytes": "3"])
+        #expect(transport.patches.first?.values == ["log_max_size_mb": "13"])
         #expect(transport.patches.first?.revision == 1)
         #expect(transport.prefPatches.isEmpty)
         #expect(editor.optimistic.isEmpty)
-        #expect(transport.config["upload_limit_bytes"] == "3")
+        #expect(transport.config["log_max_size_mb"] == "13")
     }
 
     @Test func ignoresNoOpEdits() async {
@@ -473,13 +484,13 @@ struct ConfigEditorTests {
     }
 
     @Test func setNowSplitsAcrossChannelsInOneAction() async {
-        let transport = FakeConfigTransport(config: ["cdn_multi_enabled": "false", "proxy_mode": "system"])
+        let transport = FakeConfigTransport(config: ["cdn_multi_enabled": "false", "idle_file_scan": "false"])
         let editor = makeEditor(transport)
-        editor.setNow(["cdn_multi_enabled": "true", "proxy_mode": "none"])
+        editor.setNow(["cdn_multi_enabled": "true", "idle_file_scan": "true"])
         await editor.settle()
-        #expect(transport.patches.count == 1 && transport.patches[0].values == ["proxy_mode": "none"])
+        #expect(transport.patches.count == 1 && transport.patches[0].values == ["idle_file_scan": "true"])
         #expect(transport.prefPatches.count == 1 && transport.prefPatches[0].values == ["download.cdn_multi_enabled": .bool(true)])
-        #expect(transport.config["proxy_mode"] == "none")
+        #expect(transport.config["idle_file_scan"] == "true")
         #expect(transport.config["cdn_multi_enabled"] == "true")
     }
 
@@ -539,5 +550,23 @@ struct ConfigEditorTests {
         #expect(ConfigEditor.configMatches("1.5", "1.5"))
         #expect(!ConfigEditor.configMatches("2", "1"))
         #expect(!ConfigEditor.configMatches(nil, "1"))
+    }
+}
+
+@MainActor
+struct FileSizeUnitsPreferenceTests {
+    @Test func fileSizeUnitsRoundTripThroughDeviceDefaults() throws {
+        let suiteName = "FileSizeUnitsPreferenceTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let appearance = AppearanceStore(defaults: defaults)
+        #expect(appearance.fileSizeUnits == .legacy)
+        #expect(Format.bytes(1536, style: .legacy).description == "1.50 KB")
+        appearance.fileSizeUnits = .iec
+        #expect(defaults.string(forKey: "appearance.file_size_units") == "iec")
+        #expect(Format.bytes(1536, style: .iec).description == "1.50 KiB")
+        #expect(Format.speed(1536, style: .iec)?.description == "1.50 KiB/s")
+        let reloaded = AppearanceStore(defaults: defaults)
+        #expect(reloaded.fileSizeUnits == .iec)
     }
 }

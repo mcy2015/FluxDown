@@ -3,10 +3,12 @@ import { ArrowRight, Check, Zap } from "lucide-react";
 import type { Lang } from "@/i18n/config";
 import { pricing } from "@/i18n/messages/pricing";
 import { BrandIcon } from "@/components/icons/brand";
-import { formatDate, formatMinor } from "@/components/pay/money";
+import { formatMinor } from "@/components/pay/money";
 import { PlanBadge, PlanRibbon } from "./PlanBadge";
+import { isCard, planBrief } from "./plans";
 import WebPurchase from "./WebPurchase";
 import type { CloudPlan } from "./types";
+import { readReferralLink } from "./referralLink";
 import { withBase } from "@/lib/base";
 
 interface Props {
@@ -26,18 +28,20 @@ function lgCols(total: number): number {
 
 const LG_GRID: Record<number, string> = { 2: "lg:grid-cols-2", 3: "lg:grid-cols-3", 4: "lg:grid-cols-4" };
 
-/** Periodic membership card: a membership with a positive billing period (missing / null = permanent). */
-function isCard(plan: CloudPlan): boolean {
-  return typeof plan.billingPeriodDays === "number" && plan.billingPeriodDays > 0;
-}
-
 /**
  * Plan columns: the always-free desktop app first, then the live FluxCloud catalog.
  * Catalog failures degrade silently to static placeholder cards (price TBD), as before.
+ * Promo link `?ref=<CODE>&plan=<planCode>`: `ref` is stashed for the purchase dialog; `plan` auto-opens that
+ * plan's dialog once the catalog is ready (only if it is paid and purchasable).
  */
 export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) {
   const t = pricing[lang].plans;
   const [catalog, setCatalog] = useState<Catalog>({ state: "loading" });
+  const [linkPlan, setLinkPlan] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLinkPlan(readReferralLink().plan);
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -62,7 +66,7 @@ export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) 
   if (catalog.state === "loading") {
     cells.push(<SkeletonCell key="s1" label={t.loading} />, <SkeletonCell key="s2" label={t.loading} />);
   } else if (catalog.state === "ready") {
-    for (const plan of catalog.plans.filter((p) => !isCard(p))) cells.push(<CloudPlanCell key={plan.code} plan={plan} lang={lang} />);
+    for (const plan of catalog.plans.filter((p) => !isCard(p))) cells.push(<CloudPlanCell key={plan.code} plan={plan} lang={lang} autoOpen={plan.code === linkPlan} />);
   } else {
     cells.push(
       <PlanShell key="fb-free" tag={t.cloudTag} name={t.fallback.freeName} price={t.free} desc={t.fallback.freeDesc} />,
@@ -112,7 +116,7 @@ export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) 
         <div className="fig mt-5">
           <div className="cells grid-cols-1 md:grid-cols-2 lg:grid-cols-3">
             {cards.map((plan) => (
-              <CloudPlanCell key={plan.code} plan={plan} lang={lang} />
+              <CloudPlanCell key={plan.code} plan={plan} lang={lang} autoOpen={plan.code === linkPlan} />
             ))}
           </div>
         </div>
@@ -148,7 +152,7 @@ function AppCell({ lang, downloadHref, sourceHref }: Props) {
   );
 }
 
-function CloudPlanCell({ plan, lang }: { plan: CloudPlan; lang: Lang }) {
+function CloudPlanCell({ plan, lang, autoOpen }: { plan: CloudPlan; lang: Lang; autoOpen?: boolean }) {
   const t = pricing[lang].plans;
   const c = plan.campaign;
   const stage = c ? c.stages[c.currentStageIndex] : null;
@@ -166,7 +170,6 @@ function CloudPlanCell({ plan, lang }: { plan: CloudPlan; lang: Lang }) {
       price={priceMinor === 0 ? t.free : formatMinor(priceMinor, plan.currency, lang)}
       strike={c != null && c.effectivePriceMinor < plan.priceMinor ? formatMinor(plan.priceMinor, plan.currency, lang) : undefined}
       period={priceMinor > 0 ? (isCard(plan) ? pricing[lang].cards.period(plan.billingPeriodDays ?? 0) : t.oneTime) : undefined}
-      note={c?.endAt ? t.campaignEnds(formatDate(c.endAt, lang)) : undefined}
       campaign={
         c && (
           <div className="mb-5 mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 border border-accent/30 bg-accent-soft px-3 py-2 text-xs">
@@ -187,7 +190,7 @@ function CloudPlanCell({ plan, lang }: { plan: CloudPlan; lang: Lang }) {
         (plan.purchasable !== false ? (
           <>
             {/* USDT checkout hidden on the mainland-filed site (crypto payments are not allowed in mainland China); FluxCloud still supports it. */}
-            <WebPurchase plan={{ code: plan.code, name: plan.name, priceMinor, currency: plan.currency, basePriceMinor: plan.priceMinor, priceUsdtMicros: null }} lang={lang} />
+            <WebPurchase plan={planBrief(plan)} lang={lang} autoOpen={autoOpen} />
             <p className="mt-2.5 text-center text-xs text-subtle">{t.buyInApp}</p>
           </>
         ) : (
@@ -204,7 +207,6 @@ interface ShellProps {
   price: string;
   period?: string;
   strike?: string;
-  note?: string;
   desc?: string;
   features?: readonly string[];
   badge?: ReactNode;
@@ -229,7 +231,6 @@ function PlanShell(p: ShellProps) {
         {p.strike && <s className="num text-base text-subtle">{p.strike}</s>}
         {p.period && <span className="font-mono text-xs uppercase tracking-[0.08em] text-muted">/ {p.period}</span>}
       </div>
-      {p.note && <p className="mt-2 text-xs text-muted">{p.note}</p>}
       {p.desc && <p className="mt-5 text-sm leading-relaxed text-muted">{p.desc}</p>}
       {p.features && p.features.length > 0 && (
         <ul className="mt-6 space-y-2.5 border-t border-dashed border-line pt-6">

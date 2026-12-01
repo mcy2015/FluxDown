@@ -3,7 +3,7 @@ title: 插件系统概览
 description: FluxDown 插件能做什么、如何选择开发路线（纯 JavaScript 或 TypeScript SDK）、怎么运行、怎么安装，以及各客户端的支持情况。
 section: plugins
 order: 1
-sourceHash: "35d80becca37"
+sourceHash: "874c42550a40"
 ---
 
 FluxDown 插件是一个文件夹（或这个文件夹打成的 `.fxplug` zip 包），里面有一份 `manifest.json` 和若干 JavaScript 文件。manifest 声明插件贡献了什么，脚本则由 FluxDown 在后台服务的沙箱里，于合适的时机调用。
@@ -97,7 +97,8 @@ hooks 是发出即不管的通知：
 
 | 限制 | 值 |
 |---|---|
-| resolve / 订阅超时 | 默认 10 秒；入口上的 `timeoutMs` 可调整，硬顶 30 秒 |
+| resolve 超时 | 默认 10 秒；入口上的 `timeoutMs` 可调整，硬顶 120 秒（0.6.8 及更早：30 秒） |
+| 订阅超时 | 默认 10 秒；入口上的 `timeoutMs` 可调整，硬顶 30 秒 |
 | auth 超时 | 默认 30 秒；`auth.timeoutMs` 可调整，硬顶 30 秒 |
 | 拦截器超时 | 默认 5 秒；`interceptors.timeoutMs` 可调整，硬顶 30 秒。`liveSegments` 上限 2 秒，`refresh` 上限 5 秒。带 `ffmpeg` 或 `ytdlp` 权限的插件，其 `finalize` 使用与 hooks 相同的外部工具长预算 |
 | resolve、auth、订阅、拦截器内存 | 64 MB |
@@ -111,8 +112,8 @@ hooks 是发出即不管的通知：
 
 在桌面应用或 Web 端打开**设置 → 扩展 → 插件**，有三条路：
 
-- **安装 .fxplug / .zip 插件**——上传一个 `.fxplug` 文件（就是插件文件夹打的 zip，见[打包与市场](/docs/zh/plugins/packaging/)）。在 Web 端，文件在浏览器里选取，再上传到宿主。
-- **从目录安装（开发模式）**——指向一个含 `manifest.json` 的文件夹。FluxDown 只记录文件夹路径，不拷贝。**开发模式**开关只控制是否显示这个输入框（默认开启）；关闭后仍可上传 zip 或使用市场。开发模式插件带「开发模式」徽标和**重新加载**按钮，见下文。
+- **安装 .fxplug / .zip 插件**——上传一个 `.fxplug` 文件（就是插件文件夹打的 zip，见[打包与市场](/docs/zh/plugins/packaging/)）。在 Web 端，文件在浏览器里选取，再上传到宿主。仅在**开发模式**开关打开时显示（见下）。
+- **从目录安装（开发模式）**——指向一个含 `manifest.json` 的文件夹。FluxDown 只记录文件夹路径，不拷贝。**开发模式**开关（默认关闭，不跨次记忆）控制整个安装区——这个输入框与**安装 .fxplug / .zip 插件**——是否显示；关闭时请从插件市场安装。开发模式插件带「开发模式」徽标和**重新加载**按钮，见下文。
 - **插件市场**——在应用内浏览并安装已发布的插件。
 
 目录安装时填写的路径，是**运行 FluxDown 后台服务的那台机器**上的路径，不是浏览器所在机器上的路径。桌面应用里两者是同一台机器；无头服务器或 Docker 容器则要填服务器或容器内的路径——例如把你的 `dist/` 目录挂载进容器，再填容器内的路径。

@@ -12,10 +12,12 @@ import com.fluxdown.core.host.ImportProgress
 import com.fluxdown.core.host.ImportRetry
 import com.fluxdown.core.host.ImportSummary
 import com.fluxdown.core.host.ImportUpdate
+import com.fluxdown.core.host.PluginDiagnostic
 import com.fluxdown.core.model.BtFile
 import com.fluxdown.core.model.Category
 import com.fluxdown.core.model.CloudDevice
 import com.fluxdown.core.model.FileExistsAction
+import com.fluxdown.core.model.HlsFragmentProgress
 import com.fluxdown.core.model.HlsOption
 import com.fluxdown.core.model.PluginCandidate
 import com.fluxdown.core.model.HostInfo
@@ -61,12 +63,15 @@ internal suspend inline fun <T> guarded(block: () -> T): T = try {
 }
 
 internal fun FluxException.toHost(): HostException = when (this) {
-    is FluxException.Rpc -> HostException(code.toCore(), reason, retryable, detail, this)
+    is FluxException.Rpc -> HostException(code.toCore(), reason, retryable, detail, this, pluginDiagnostic?.toCore())
     is FluxException.Transport -> HostException(HostErrorCode.Unavailable, null, true, detail, this)
     is FluxException.Closed -> HostException(HostErrorCode.Cancelled, null, false, "session closed", this)
 }
 
-internal fun HostErrorDto.toHost(): HostException = HostException(code.toCore(), reason, retryable, message)
+internal fun HostErrorDto.toHost(): HostException =
+    HostException(code.toCore(), reason, retryable, message, pluginDiagnostic = pluginDiagnostic?.toCore())
+
+private fun PluginDiagnosticDto.toCore() = PluginDiagnostic(kind, path, line, column)
 
 internal fun ErrorCodeDto.toCore(): HostErrorCode = when (this) {
     ErrorCodeDto.PROTOCOL_INCOMPATIBLE -> HostErrorCode.ProtocolIncompatible
@@ -174,6 +179,11 @@ internal fun TaskDto.toCore() = Task(
     seedingStatus = SeedingStatus.of(seedingStatus),
     seedingMessage = seedingMessage,
     seedingTimeSecs = seedingTimeSecs,
+    btSequential = btSequential,
+    btFirstLastPiecesFirst = btFirstLastPiecesFirst,
+    btDownloadLimitBps = btDownloadLimitBps,
+    seedUploadLimitBps = seedUploadLimitBps,
+    btSuperSeeding = btSuperSeeding,
 )
 
 internal fun SegmentDto.toCore() = Segment(
@@ -191,6 +201,7 @@ internal fun TaskRuntimeDto.toCore() = TaskRuntime(
     connectedPeers = connectedPeers?.toInt(),
     totalBytes = totalBytes,
     segments = segments.map { it.toCore() },
+    hlsFragments = hlsFragments?.let { HlsFragmentProgress(it.written.toLong(), it.total.toLong()) },
 )
 
 internal fun QueueDto.toCore() = Queue(
@@ -238,7 +249,7 @@ internal fun SelectionRequestDto.toCore() = SelectionRequest(
 
 internal fun SelectionKindDto.toCore(): SelectionKind = when (this) {
     is SelectionKindDto.Hls -> SelectionKind.Hls(options.map { HlsOption(it.index, it.bandwidth, it.width, it.height) })
-    is SelectionKindDto.Bt -> SelectionKind.Bt(files.map { BtFile(it.index, it.path, it.size) })
+    is SelectionKindDto.Bt -> SelectionKind.Bt(files.map { BtFile(it.index, it.path, it.size) }, saveDir)
     is SelectionKindDto.Variant -> SelectionKind.Variant(
         options.map {
             VariantOption(it.index, it.label, it.container, it.bandwidth, it.width, it.height, it.totalBytes)
@@ -274,7 +285,7 @@ internal fun FileExistsAction.toDto(): FileExistsActionDto = when (this) {
 
 internal fun SelectionOutcomeDto.toCore(): SelectionOutcome = when (this) {
     is SelectionOutcomeDto.Hls -> SelectionOutcome.Hls(index)
-    is SelectionOutcomeDto.Bt -> SelectionOutcome.Bt(indices)
+    is SelectionOutcomeDto.Bt -> SelectionOutcome.Bt(indices, saveDir, customName)
     is SelectionOutcomeDto.Variant -> SelectionOutcome.Variant(index)
     is SelectionOutcomeDto.FileExists -> SelectionOutcome.FileExists(action.toCore())
     is SelectionOutcomeDto.Cancelled -> SelectionOutcome.Cancelled
@@ -283,7 +294,7 @@ internal fun SelectionOutcomeDto.toCore(): SelectionOutcome = when (this) {
 
 internal fun SelectionOutcome.toDto(): SelectionOutcomeDto = when (this) {
     is SelectionOutcome.Hls -> SelectionOutcomeDto.Hls(index)
-    is SelectionOutcome.Bt -> SelectionOutcomeDto.Bt(indices)
+    is SelectionOutcome.Bt -> SelectionOutcomeDto.Bt(indices, saveDir, customName)
     is SelectionOutcome.Variant -> SelectionOutcomeDto.Variant(index)
     is SelectionOutcome.FileExists -> SelectionOutcomeDto.FileExists(action.toDto())
     is SelectionOutcome.Plugin -> SelectionOutcomeDto.Plugin(identity, remember)
@@ -459,7 +470,7 @@ internal fun ImportBatch.toDto() = ImportBatchDto(
 
 /** 单条拒绝没有文案（`message` 只带违规字段名）：空串按「无说明」处理，由 reason / code 兜底。 */
 internal fun HostErrorDto.toImportError(): HostException =
-    HostException(code.toCore(), reason, retryable, message.ifEmpty { null })
+    HostException(code.toCore(), reason, retryable, message.ifEmpty { null }, pluginDiagnostic = pluginDiagnostic?.toCore())
 
 internal fun ImportProgressDto.toCore() = ImportProgress(
     total = total.toInt(),

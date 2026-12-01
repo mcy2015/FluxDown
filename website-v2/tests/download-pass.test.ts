@@ -1,5 +1,7 @@
 import { afterAll, beforeEach, expect, mock, test } from "bun:test";
-import { DOWNLOAD_PASS_COOKIE, issueDownloadPass, verifyDownloadPass } from "../src/lib/download-pass";
+import {
+  DOWNLOAD_PASS_COOKIE, MEMBER_PASS_COOKIE, issueDownloadPass, issueMemberPass, verifyDownloadPass,
+} from "../src/lib/download-pass";
 
 const SECRET = "pass-secret";
 const IP = "114.114.114.114";
@@ -7,6 +9,7 @@ let secret: string | undefined = SECRET;
 // 与 download-route.test.ts / bt-guard-proxy.test.ts 共用同一进程的模块表：导出名集合须与它们一致。
 const configure = () => mock.module("astro:env/server", () => ({
   GITHUB_TOKEN: "", GITHUB_REPO: "owner/repo", FLUXCLOUD_API_BASE: "", DOWNLOAD_PASS_SECRET: secret,
+  CN_CDN_DAILY_BUDGET_GB: 0,
 }));
 configure();
 // 动态 import：路由模块须在 astro:env/server 被 mock 之后才加载（静态 import 会先于 mock 求值）。
@@ -77,6 +80,10 @@ test("GET asks for the captcha only from mainland edge visitors without a valid 
     [{ cookie: `${DOWNLOAD_PASS_COOKIE}=${issueDownloadPass(SECRET, IP)}` }, false],
     [{ cookie: `${DOWNLOAD_PASS_COOKIE}=${issueDownloadPass(SECRET, "8.8.8.8")}` }, true],
     [{ country: "US" }, false],
+    // 会员通行证免验证码；验证码通行证的值换到会员 Cookie 名下不算（签名按用途区分）。
+    [{ cookie: `${MEMBER_PASS_COOKIE}=${issueMemberPass(SECRET, IP)}` }, false],
+    [{ cookie: `${MEMBER_PASS_COOKIE}=${issueMemberPass(SECRET, "8.8.8.8")}` }, true],
+    [{ cookie: `${MEMBER_PASS_COOKIE}=${issueDownloadPass(SECRET, IP)}` }, true],
     [{ edge: null }, false],
   ];
   for (const [options, required] of cases) {

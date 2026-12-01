@@ -1,8 +1,9 @@
 // 各方法的 params / 非 DTO 结果类型（按 wire 名归类）。
 // daemon 端的 id 参数在服务端带别名（`id` / `taskId` / `queueId` / `groupId` 等价），这里统一用语义名。
 
-import type { RemoteTaskDto } from './agent';
+import type { PowerAction, PowerLowSpeedCondition, RemoteTaskDto, SyncAcceptAction, SyncCollectionPolicyDto } from './agent';
 import type { JsonValue } from './common';
+import type { RpcErrorData } from './error';
 import type { ComponentKind, ComponentStatusDto } from './plugin';
 import type { ServiceHello } from './rpc';
 import type { CreateTaskRequest, DownloadRequest } from './task';
@@ -23,7 +24,30 @@ export interface DaemonSeedLocalParams {
   trackers?: string[];
   /** true = 不因分享率 / 时长 / 不活跃限制而停止做种。 */
   unlimited: boolean;
+  /** 生成的种子格式（缺省 `v1`）；给了 `torrentPath` 时忽略。 */
+  version?: SeedTorrentVersion;
+  /** 生成私有种子。 */
+  private?: boolean;
+  /** 分片大小（字节，2 的幂且 >= 16384）；0 / 缺省 = 自动。 */
+  pieceLength?: number;
+  /** 写入种子的 HTTP 源（BEP 19 `url-list`）。 */
+  webSeeds?: string[];
+  /** 写入种子的注释。 */
+  comment?: string;
+  /** 写入 info 字典的来源标记（会改变 info hash）。 */
+  source?: string;
+  /** 以超级做种模式做种。 */
+  superSeeding?: boolean;
+  /** 只在给了 `torrentPath` 时有意义：信任数据完整，跳过哈希校验。 */
+  skipCheck?: boolean;
+  /** 非空 = 同时把生成的 `.torrent` 写到守护进程主机的这个绝对路径。 */
+  torrentOutput?: string;
+  /** true = 只生成种子文件、不建任务（必须给 `torrentOutput`，结果 `taskId` 为空串）。 */
+  createOnly?: boolean;
 }
+
+/** 本机做种生成的种子格式（`DaemonSeedLocalParams.version`）。 */
+export type SeedTorrentVersion = 'v1' | 'v2' | 'hybrid';
 
 /** `daemon.task.torrentShare`：取 BT 任务的磁力链接，可选同时带回 .torrent 字节。 */
 export interface DaemonTorrentShareParams {
@@ -47,6 +71,63 @@ export interface TaskChangeUrlParams {
 export interface TaskSetSegmentsParams {
   taskId: string;
   segments: number;
+}
+
+/** `daemon.task.setPiecePicking`：省略的字段保持不变。 */
+export interface TaskSetPiecePickingParams {
+  taskId: string;
+  sequential?: boolean;
+  firstLastPiecesFirst?: boolean;
+}
+
+/** BT 文件优先级（`BT_FILE_PRIORITY_*`，对齐 qBittorrent）：0 不下载 / 1 普通 / 6 高 / 7 最高。 */
+export const BT_FILE_PRIORITY_SKIP = 0;
+export const BT_FILE_PRIORITY_NORMAL = 1;
+export const BT_FILE_PRIORITY_HIGH = 6;
+export const BT_FILE_PRIORITY_MAXIMUM = 7;
+
+/** `daemon.task.setFilePriorities` 的一项（`BtFilePriorityDto`）。 */
+export interface BtFilePriorityDto {
+  index: number;
+  priority: number;
+}
+
+/** `daemon.task.setFilePriorities`：只改列出的文件，其余不变。 */
+export interface SetTaskFilePrioritiesParams {
+  taskId: string;
+  priorities: BtFilePriorityDto[];
+}
+
+/** `daemon.task.renameBtFile`：`path` 是任务目录内的新相对路径（`/` 分隔）。 */
+export interface RenameBtFileParams {
+  taskId: string;
+  index: number;
+  path: string;
+}
+
+/** `daemon.task.moveStorage`：`saveDir` 是守护进程主机上的绝对路径。 */
+export interface MoveTaskStorageParams {
+  taskId: string;
+  saveDir: string;
+}
+
+/** `daemon.task.setBtLimits`：字节/秒，0 = 不限；缺省字段保持不变。 */
+export interface SetTaskBtLimitsParams {
+  taskId: string;
+  downloadLimitBps?: number;
+  uploadLimitBps?: number;
+}
+
+/** `daemon.task.setSuperSeeding`。 */
+export interface SetTaskSuperSeedingParams {
+  taskId: string;
+  enabled: boolean;
+}
+
+/** `daemon.task.addWebSeed` (BEP 19). */
+export interface AddTaskWebSeedParams {
+  taskId: string;
+  url: string;
 }
 
 export interface TaskDeleteParams {
@@ -158,6 +239,11 @@ export interface FsListParams {
   path?: string;
 }
 
+/** `daemon.fs.defaultFileExists`: checks one filename in the daemon's default download directory. */
+export interface FsDefaultFileExistsParams {
+  fileName: string;
+}
+
 // ── daemon.rss ──
 
 export interface RssSourceIdParams {
@@ -192,12 +278,16 @@ export interface PluginSetEnabledParams {
 export interface PluginSetSiteDefaultParams {
   site: string;
   identity: string | null;
+  /** 尚无记录时一并写入的候选插件（与已有记录合并）；插件页按 URL 模式冲突预先选定时发送。 */
+  candidates?: string[];
 }
 
 export interface PluginUpdateSettingsParams {
   identity: string;
   /** 设置键 → 字符串值。 */
   entries: Record<string, string>;
+  /** true = 逐键校验、应用合法键并返回 `PluginSettingsUpdateResultDto`（云同步用）；缺省 = 全有或全无。 */
+  lenient?: boolean;
 }
 
 /** `daemon.plugin.install`：`blobId` 是先经 daemon blob 上传端点得到的一次性引用。 */
@@ -383,8 +473,12 @@ export interface PreferencesPatchResult {
 }
 
 export interface PowerArmParams {
-  /** 全部任务完成后再等待的秒数（0 = 立即）。 */
+  /** 完成模式在 daemon 在线且没有待完成任务时开始倒计时；0 仅在线且有任务时接受。 */
   delaySecs: number;
+  /** 缺省 = shutdown。 */
+  action?: PowerAction;
+  /** Replaces completion mode with a fixed 30-second cancellable warning; `quit` is not supported. */
+  lowSpeed?: PowerLowSpeedCondition | null;
 }
 
 export interface PowerArmResult {
@@ -415,9 +509,66 @@ export interface RemoteCommandParams {
   deleteFiles?: boolean;
 }
 
+/** `agent.remote.commandMany` 单次请求的任务数上限（镜像 `REMOTE_COMMAND_MANY_MAX`），客户端按此分块。 */
+export const REMOTE_COMMAND_MANY_MAX = 1000;
+
+export interface RemoteCommandManyParams {
+  taskIds: string[];
+  action: 'pause' | 'resume' | 'delete' | 'cancel';
+  /** 仅 `delete`：目标设备同时删除已下载文件。 */
+  deleteFiles?: boolean;
+}
+
+export interface RemoteCommandFailure {
+  taskId: string;
+  error: RpcErrorData;
+}
+
+/** `succeeded` 与 `failed` 互斥，合起来覆盖去重后的全部 id。 */
+export interface RemoteCommandManyResult {
+  succeeded: string[];
+  failed: RemoteCommandFailure[];
+}
+
 export interface SyncLocalOnlyParams {
   keys: string[];
   localOnly: boolean;
+  /** 恢复同步时以哪一侧为准；缺省 = 云端。 */
+  prefer?: SyncPrefer;
+}
+
+/** 重新加入同步时以哪一侧为准（`SyncLocalOnlyParams.prefer`）。 */
+export type SyncPrefer = 'cloud' | 'local';
+
+/** `agent.sync.setCollectionPolicy`：`collection` 是集合范围键（`rss.sources` 等）。 */
+export interface SyncCollectionPolicyParams {
+  collection: string;
+  policy: SyncCollectionPolicyDto;
+}
+
+/** `agent.sync.dismissPending`。 */
+export interface SyncPendingIdParams {
+  id: string;
+}
+
+/**
+ * `agent.sync.acceptPending`：`values` = 补填的凭据字段；`action` 见 `SyncAcceptAction`
+ * （`bulkDelete` 取 `follow` / `keep` / `restore`，RSS `credentials` 可取 `urlHasNoCredentials`）。
+ */
+export interface SyncAcceptPendingParams {
+  id: string;
+  values?: Record<string, JsonValue>;
+  action?: SyncAcceptAction;
+}
+
+/** `agent.sync.overwriteCloud` / `restoreFromCloud`：`dryRun` 只返回变更清单。 */
+export interface SyncBulkParams {
+  dryRun: boolean;
+}
+
+/** `agent.sync.revert`。 */
+export interface SyncHistoryRevertParams {
+  id: string;
 }
 
 // ── agent.link ──
@@ -521,7 +672,7 @@ export type OpenAssociation = 'torrent' | 'magnet' | 'ed2k';
 export interface CaptureSubmitParams {
   /** 外部下载请求。 */
   request: DownloadRequest;
-  /** true = 直接建任务；缺省 false = 恒排入确认队列。 */
+  /** true = 系统打开的链接：按「免打扰下载」偏好直接建任务，偏好关闭则排入确认队列；缺省 false = 恒排入确认队列。 */
   silent?: boolean;
   association?: OpenAssociation;
 }

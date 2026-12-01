@@ -180,18 +180,23 @@ public enum PluginFailure {
     }
 }
 
-/// 引擎产出的稳定任务错误消息；客户端按整串（trim 后）匹配并本地化展示，其余消息原样显示。
+/// 引擎产出的稳定任务错误消息；HTML 诊断按前缀匹配，其余按整串匹配。
 public enum TaskErrorMessage {
     /// 镜像 `native/engine/src/downloader.rs` 的 `POST_ONLY_ENDPOINT_MESSAGE`。
     public static let postOnlyEndpoint = "This link only accepts POST requests (HTTP 405); start the download from the browser"
     /// 镜像 `native/engine/src/downloader.rs` 的 `POST_ONLY_RESUME_MESSAGE`。
     public static let postOnlyResume = "This task was started by a browser POST request and cannot be resumed; start it again from the browser"
+    private static let unexpectedHtmlPrefix = "server returned HTML page (Content-Type: "
+    private static let htmlResponseChanged = "the server did not return a complete HTML page; nothing was saved"
 
     /// 命中稳定消息时返回共享 i18n 键，否则 nil。
     public static func localizationKey(for message: String) -> String? {
-        switch message.trimmingCharacters(in: .whitespacesAndNewlines) {
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix(unexpectedHtmlPrefix) { return "taskErrorUnexpectedHtml" }
+        return switch text {
         case postOnlyEndpoint: "taskErrorPostOnlyEndpoint"
         case postOnlyResume: "taskErrorPostOnlyResume"
+        case htmlResponseChanged: "taskErrorHtmlChanged"
         default: nil
         }
     }
@@ -235,6 +240,96 @@ public struct SetSeedLimitsParams: Codable, Sendable, Hashable {
         self.seedTimeLimitMinutes = seedTimeLimitMinutes
         self.inactiveTimeLimitMinutes = inactiveTimeLimitMinutes
         self.uploadLimitBps = uploadLimitBps
+    }
+}
+
+/// `daemon.task.setPiecePicking`：省略的字段保持不变。`nil` 不写键（serde `Option` = None）。
+public struct SetTaskPiecePickingParams: Codable, Sendable, Hashable {
+    public var taskId: String
+    public var sequential: Bool?
+    public var firstLastPiecesFirst: Bool?
+
+    public init(taskId: String, sequential: Bool? = nil, firstLastPiecesFirst: Bool? = nil) {
+        self.taskId = taskId
+        self.sequential = sequential
+        self.firstLastPiecesFirst = firstLastPiecesFirst
+    }
+}
+
+/// 任务菜单「选片方式」：下载顺序单选 + 「先下载首尾文件块」独立勾选。
+///
+/// 仅当所选任务全部是未完成的 BT（`magnet:` / `torrent-file://`，大小写不敏感）时显示。
+/// 不看文件是否在这台手机上：正在控制的远端主机同样走 `daemon.task.setPiecePicking`。
+/// 顺序：全体 `btSequential == false` 为最稀有优先（缺省），全体为 true 为按顺序下载；
+/// 混选或菜单不显示时两项都不点亮。点选只对状态不同的任务发 `sequential`。
+/// 「先下载首尾文件块」勾选 = 全部已开；点击把该项设为 `!allOn`，且只发送该字段。
+public struct PiecePickingMenu: Sendable, Hashable {
+    /// 下载顺序。全体一致才点亮对应单选；混合或不可见为 ``mixed``。
+    public enum Order: Sendable, Hashable {
+        /// 全体 `btSequential == false`（缺省：最稀有优先）。
+        case rarest
+        /// 全体 `btSequential == true`。
+        case sequential
+        /// 有的开、有的关，或菜单不显示（两个单选都不选）。
+        case mixed
+    }
+
+    public var shown: Bool
+    /// 全部所选任务都开了「先下载首尾文件块」。
+    public var firstLastOn: Bool
+    public var taskIds: [String]
+    /// 当前 `btSequential == true` 的任务。与 `taskIds` 一起决定顺序，并跳过已是目标值的任务。
+    private var sequentialTaskIds: Set<String>
+
+    /// 全体一致才点亮；空选区与不可见选区为 ``Order/mixed``。
+    public var order: Order {
+        guard shown, !taskIds.isEmpty else { return .mixed }
+        if taskIds.allSatisfy({ sequentialTaskIds.contains($0) }) { return .sequential }
+        if taskIds.allSatisfy({ !sequentialTaskIds.contains($0) }) { return .rarest }
+        return .mixed
+    }
+
+    public init(shown: Bool, firstLastOn: Bool, taskIds: [String], sequentialTaskIds: Set<String> = []) {
+        self.shown = shown
+        self.firstLastOn = firstLastOn
+        self.taskIds = taskIds
+        self.sequentialTaskIds = sequentialTaskIds
+    }
+
+    public static func facts(tasks: [DownloadTask]) -> PiecePickingMenu {
+        let eligible = !tasks.isEmpty && tasks.allSatisfy(Self.isEligible)
+        guard eligible else {
+            return PiecePickingMenu(shown: false, firstLastOn: false, taskIds: [])
+        }
+        return PiecePickingMenu(
+            shown: true,
+            firstLastOn: tasks.allSatisfy(\.btFirstLastPiecesFirst),
+            taskIds: tasks.map(\.taskId),
+            sequentialTaskIds: Set(tasks.filter(\.btSequential).map(\.taskId))
+        )
+    }
+
+    /// 把下载顺序设为 `sequential`（`false` = 最稀有优先）。只带 `sequential`；
+    /// 已是该状态的任务跳过。菜单不显示或全体已是目标值时为空（不下发）。
+    public func settingSequential(_ sequential: Bool) -> [SetTaskPiecePickingParams] {
+        guard shown else { return [] }
+        return taskIds.compactMap { id in
+            guard sequentialTaskIds.contains(id) != sequential else { return nil }
+            return SetTaskPiecePickingParams(taskId: id, sequential: sequential)
+        }
+    }
+
+    /// 把「先下载首尾文件块」设为当前全开态的反面；只带 `firstLastPiecesFirst`。
+    public func togglingFirstLast() -> [SetTaskPiecePickingParams] {
+        guard shown else { return [] }
+        let next = !firstLastOn
+        return taskIds.map { SetTaskPiecePickingParams(taskId: $0, firstLastPiecesFirst: next) }
+    }
+
+    private static func isEligible(_ task: DownloadTask) -> Bool {
+        guard task.status != .completed else { return false }
+        let url = task.url.lowercased()
+        return url.hasPrefix("magnet:") || url.hasPrefix("torrent-file://")
     }
 }
 

@@ -6,36 +6,45 @@
 import { X, ArrowRight } from "lucide-react";
 import { barAnnouncement, DISMISSED_KEY } from "@/lib/announcements";
 import { href } from "@/i18n/routing";
-import type { Lang } from "@/i18n/config";
+import { toBaselineLang, type Lang } from "@/i18n/config";
 
 interface Props {
   lang: Lang;
 }
 const { lang } = Astro.props;
 const item = barAnnouncement();
+// 公告数据与条内文案只有 en / zh 手写基线,机器翻译语言沿用 en
+const copyLang = toBaselineLang(lang);
 const t = {
   en: { label: "Announcement", cta: "Take a look", close: "Dismiss announcement" },
   zh: { label: "公告", cta: "去看看", close: "关闭公告" },
-}[lang];
+}[copyLang];
 ---
 
 {
   item && (
-    <div class="ann-bar" id="announcement-bar" data-id={item.id} role="region" aria-label={t.label}>
+    <div
+      class="ann-bar"
+      id="announcement-bar"
+      data-id={item.id}
+      data-ends-at={item.endsAt ?? ""}
+      role="region"
+      aria-label={t.label}
+    >
       <div class="frame ann-inner">
         <span class="live-dot shrink-0" aria-hidden="true" />
         <time class="ann-date" datetime={item.date}>{item.date}</time>
         <p class="ann-text">
           {item.link ? (
             <a href={href(item.link, lang)} class="ann-link" data-ann-dismiss>
-              <span>{item.text[lang]}</span>
+              <span>{item.text[copyLang]}</span>
               <span class="ann-cta">
                 {t.cta}
                 <ArrowRight size={13} strokeWidth={2} aria-hidden="true" />
               </span>
             </a>
           ) : (
-            item.text[lang]
+            item.text[copyLang]
           )}
         </p>
         <button type="button" class="ann-close" aria-label={t.close} data-ann-dismiss>
@@ -52,6 +61,14 @@ const t = {
         var bar = document.getElementById("announcement-bar");
         if (!bar) return;
         var id = bar.getAttribute("data-id");
+        var endsAt = bar.getAttribute("data-ends-at");
+        if (endsAt) {
+          var endMs = Date.parse(endsAt);
+          if (Number.isFinite(endMs) && Date.now() > endMs) {
+            bar.remove();
+            return;
+          }
+        }
         function read() {
           try {
             var list = JSON.parse(localStorage.getItem(key) || "[]");
@@ -60,7 +77,7 @@ const t = {
             return [];
           }
         }
-        if (read().indexOf(id) !== -1) {
+        if (id && read().indexOf(id) !== -1) {
           bar.remove();
           return;
         }
@@ -68,7 +85,7 @@ const t = {
           var trigger = event.target.closest("[data-ann-dismiss]");
           if (!trigger) return;
           var list = read();
-          if (list.indexOf(id) === -1) list.push(id);
+          if (id && list.indexOf(id) === -1) list.push(id);
           try {
             localStorage.setItem(key, JSON.stringify(list));
           } catch (e) {}

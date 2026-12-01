@@ -43,6 +43,16 @@ pub struct TaskDto {
     pub seeding_status: i32,
     pub seeding_message: String,
     pub seeding_time_secs: i64,
+    /// BT 选片：按顺序下载（`daemon.task.setPiecePicking` 的 `sequential`）。
+    pub bt_sequential: bool,
+    /// BT 选片：先下载首尾文件块（`daemon.task.setPiecePicking` 的 `firstLastPiecesFirst`）。
+    pub bt_first_last_pieces_first: bool,
+    /// 任务级 BT 下载限速（字节/秒，0 = 不限；`daemon.task.setBtLimits` 的 `downloadLimitBps`）。
+    pub bt_download_limit_bps: i64,
+    /// 任务级上传限速（字节/秒，0 = 不限；`daemon.task.setBtLimits` 的 `uploadLimitBps`）。
+    pub seed_upload_limit_bps: i64,
+    /// 超级做种（`daemon.task.setSuperSeeding`）。
+    pub bt_super_seeding: bool,
 }
 
 impl From<&proto::TaskDto> for TaskDto {
@@ -71,6 +81,11 @@ impl From<&proto::TaskDto> for TaskDto {
             seeding_status: task.seeding_status,
             seeding_message: task.seeding_message.clone(),
             seeding_time_secs: task.seeding_time_secs,
+            bt_sequential: task.bt_sequential,
+            bt_first_last_pieces_first: task.bt_first_last_pieces_first,
+            bt_download_limit_bps: task.bt_download_limit_bps,
+            seed_upload_limit_bps: task.seed_upload_limit_bps,
+            bt_super_seeding: task.bt_super_seeding,
         }
     }
 }
@@ -97,6 +112,13 @@ impl From<&proto::TaskSegmentDto> for SegmentDto {
     }
 }
 
+/// HLS 点播的已写入分片数与总数。
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct HlsFragmentProgressDto {
+    pub written: u64,
+    pub total: u64,
+}
+
 /// `TaskRuntimeDto`。
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct TaskRuntimeDto {
@@ -106,6 +128,7 @@ pub struct TaskRuntimeDto {
     pub connected_peers: Option<u32>,
     pub total_bytes: i64,
     pub segments: Vec<SegmentDto>,
+    pub hls_fragments: Option<HlsFragmentProgressDto>,
 }
 
 impl From<&proto::TaskRuntimeDto> for TaskRuntimeDto {
@@ -117,6 +140,12 @@ impl From<&proto::TaskRuntimeDto> for TaskRuntimeDto {
             connected_peers: runtime.connected_peers,
             total_bytes: runtime.total_bytes,
             segments: runtime.segments.iter().map(SegmentDto::from).collect(),
+            hls_fragments: runtime
+                .hls_fragments
+                .map(|progress| HlsFragmentProgressDto {
+                    written: progress.written,
+                    total: progress.total,
+                }),
         }
     }
 }
@@ -294,6 +323,8 @@ pub enum SelectionKindDto {
     },
     Bt {
         files: Vec<BtFileDto>,
+        /// 任务当前保存目录（主机路径，供选择窗预填；旧 daemon 为空串）。
+        save_dir: String,
     },
     Variant {
         options: Vec<VariantOptionDto>,
@@ -319,11 +350,26 @@ pub enum SelectionKindDto {
 /// `SelectionOutcome`。
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
 pub enum SelectionOutcomeDto {
-    Hls { index: i32 },
-    Bt { indices: Vec<i32> },
-    Variant { index: i32 },
-    FileExists { action: FileExistsActionDto },
-    Plugin { identity: String, remember: bool },
+    Hls {
+        index: i32,
+    },
+    Bt {
+        indices: Vec<i32>,
+        /// 非空且不同于当前目录时引擎改目录后重开；`None` = 沿用。
+        save_dir: Option<String>,
+        /// 用户改的落盘名（单文件种子 = 文件名，多文件种子 = 外层目录名）；`None` = 种子内名称。
+        custom_name: Option<String>,
+    },
+    Variant {
+        index: i32,
+    },
+    FileExists {
+        action: FileExistsActionDto,
+    },
+    Plugin {
+        identity: String,
+        remember: bool,
+    },
     Cancelled,
 }
 
@@ -341,7 +387,7 @@ impl From<&proto::SelectionKind> for SelectionKindDto {
                     })
                     .collect(),
             },
-            proto::SelectionKind::Bt { files } => Self::Bt {
+            proto::SelectionKind::Bt { files, save_dir } => Self::Bt {
                 files: files
                     .iter()
                     .map(|file| BtFileDto {
@@ -350,6 +396,7 @@ impl From<&proto::SelectionKind> for SelectionKindDto {
                         size: file.size,
                     })
                     .collect(),
+                save_dir: save_dir.clone(),
             },
             proto::SelectionKind::Variant { options } => Self::Variant {
                 options: options
@@ -407,8 +454,14 @@ impl From<&proto::SelectionOutcome> for SelectionOutcomeDto {
     fn from(outcome: &proto::SelectionOutcome) -> Self {
         match outcome {
             proto::SelectionOutcome::Hls { index } => Self::Hls { index: *index },
-            proto::SelectionOutcome::Bt { indices } => Self::Bt {
+            proto::SelectionOutcome::Bt {
+                indices,
+                save_dir,
+                custom_name,
+            } => Self::Bt {
                 indices: indices.clone(),
+                save_dir: save_dir.clone(),
+                custom_name: custom_name.clone(),
             },
             proto::SelectionOutcome::Variant { index } => Self::Variant { index: *index },
             proto::SelectionOutcome::FileExists { action } => Self::FileExists {
@@ -427,7 +480,15 @@ impl From<SelectionOutcomeDto> for proto::SelectionOutcome {
     fn from(outcome: SelectionOutcomeDto) -> Self {
         match outcome {
             SelectionOutcomeDto::Hls { index } => Self::Hls { index },
-            SelectionOutcomeDto::Bt { indices } => Self::Bt { indices },
+            SelectionOutcomeDto::Bt {
+                indices,
+                save_dir,
+                custom_name,
+            } => Self::Bt {
+                indices,
+                save_dir,
+                custom_name,
+            },
             SelectionOutcomeDto::Variant { index } => Self::Variant { index },
             SelectionOutcomeDto::FileExists { action } => Self::FileExists {
                 action: action.into(),
@@ -939,7 +1000,7 @@ impl From<CreateTaskRequestDto> for proto::CreateTaskRequest {
 mod tests {
     use serde_json::json;
 
-    use super::{CategoryDto, TaskDto, unix_secs};
+    use super::{CategoryDto, SelectionKindDto, SelectionOutcomeDto, TaskDto, unix_secs};
 
     fn task_json(
         overrides: serde_json::Value,
@@ -1007,5 +1068,38 @@ mod tests {
         );
         assert_eq!(list[0].regex_pattern, "");
         assert_eq!(list[1].regex_pattern, "\\.pdf$");
+    }
+
+    #[test]
+    fn bt_save_dir_maps_both_ways() {
+        let kind = fluxdown_protocol::SelectionKind::Bt {
+            files: vec![fluxdown_protocol::BtFileDto {
+                index: 0,
+                path: "a.bin".to_owned(),
+                size: 12,
+            }],
+            save_dir: "/data".to_owned(),
+        };
+        let mapped = SelectionKindDto::from(&kind);
+        assert!(matches!(
+            mapped,
+            SelectionKindDto::Bt { ref save_dir, .. } if save_dir == "/data"
+        ));
+
+        let outcome = SelectionOutcomeDto::Bt {
+            indices: vec![0, 2],
+            save_dir: Some("/new".to_owned()),
+            custom_name: Some("我的剧集".to_owned()),
+        };
+        let wire = fluxdown_protocol::SelectionOutcome::from(outcome.clone());
+        assert_eq!(
+            wire,
+            fluxdown_protocol::SelectionOutcome::Bt {
+                indices: vec![0, 2],
+                save_dir: Some("/new".to_owned()),
+                custom_name: Some("我的剧集".to_owned()),
+            }
+        );
+        assert_eq!(SelectionOutcomeDto::from(&wire), outcome);
     }
 }

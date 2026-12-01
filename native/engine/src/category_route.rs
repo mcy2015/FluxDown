@@ -14,13 +14,14 @@
 //!
 //! HLS / DASH 的成品是 MP4，前两步按 `<stem>.mp4` 预判（[`output_name`]）。
 //!
-//! 归档插件（`contributes.archive`）：第 2、3 步选中分类目录（命中的分类或「其他」兜底）时，
-//! 按同一个成品名询问插件，合法的单层子目录名叠加在分类目录之下并写回任务路由
-//! （[`CategoryRoute::archive`]）；之后续传、重启与完成收尾都沿用，插件不再参与。只改目录、
-//! 不改文件名；插件失败只记任务活动，文件留在分类目录（`archive_target`）。
+//! 归档插件（`contributes.archive`）在起跑前给出预测目录，完成后按最终产物重新决策。
+//! 内容识别只提供有界本地事实，分类与布局仍由插件决定；完成回调无结果或失败时保留
+//! 已保存的选择。合法目录写回 [`CategoryRoute::archive`]，续传沿用已保存的目录。
+//! 只改目录、不改文件名；插件失败只记任务活动（`archive_target`）。
 //!
-//! 不参与路由：BT / eD2K（做种与共享要求文件原地不动）、任务组成员（组以基准目录为根，成员
-//! 保持组内结构）、带子路径的单条目清单与 `out=子目录/名字`（相对结构由来源决定）。
+//! 普通移动不接管 BT / eD2K、任务组成员、清单子路径与 `out=子目录/名字`。
+//! BT 仅在首次完成、恰好一个选中文件时经 `bt_archive_target` 识别，由 BT 存储迁移
+//! 整体归档；不会拆分种子目录或直接移动成员文件。
 //!
 //! 匹配语义与 agent `category_dir.rs`（确认表单预填）逐条对齐，两端共用夹具
 //! `fixtures/category_route_cases.json`。`url` 模式按通配符（`*` 任意串、`?` 单字符、
@@ -28,6 +29,9 @@
 //! 分类（不看列表位置），网址规则之间与文件名规则之间各自按列表顺序取首条命中。
 //!
 //! Signed rule packs can additionally match a bounded local file header at completion.
+
+#[cfg(feature = "plugins")]
+mod content;
 
 use std::path::Path;
 
@@ -49,13 +53,16 @@ pub struct CategoryRoute {
     pub rules: Vec<CategoryRule>,
     /// 「其他」分类的目录；空 = 不兜底。
     pub other_dir: String,
-    /// 归档插件选定的子目录；选定后续传、重启与完成收尾都沿用，不再询问插件。
+    /// 已选归档目录：续传沿用，完成回调可按最终产物替换，无结果或失败则保留。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive: Option<ArchiveRoute>,
     /// Source metadata is persisted alongside the authorized route so resume does not
     /// need to rerun the resolver or infer a title from a member filename.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive_metadata: Option<crate::model::ArchiveMetadata>,
+    /// Configured visible builtin category directories from the submitting host.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub archive_categories: std::collections::BTreeMap<String, String>,
 }
 
 /// Persisted archive destination chosen for a task.
@@ -203,8 +210,10 @@ pub(crate) async fn persist_archive_metadata(
     db.set_task_category_route(task_id, &column).await
 }
 
-/// Route a complete group at one root. Modern callback destinations use the authorized fallback
-/// directory regardless of category matches; legacy folderName results keep category-child behavior.
+/// Route a complete group at one root. The group name is display-only: it is passed to archive
+/// plugins as context but never becomes a directory. Modern callback destinations use the
+/// authorized fallback directory regardless of category matches; legacy folderName results keep
+/// category-child behavior.
 pub(crate) async fn archive_group_root(
     fallback: &str,
     group_name: &str,
@@ -227,6 +236,10 @@ pub(crate) async fn archive_group_root(
                 file_name: group_name.to_owned(),
                 metadata: metadata.cloned(),
                 is_group: true,
+                phase: crate::model::ArchivePhase::Start,
+                created_date: chrono::Utc::now().format("%Y-%m-%d").to_string(),
+                detected_type: None,
+                category_routing: true,
                 header_hex: None,
             })
             .await
@@ -255,19 +268,7 @@ pub(crate) async fn archive_group_root(
         } else {
             &route.base_dir
         };
-        let mut components = result.components;
-        if result.legacy {
-            let clean_group_name = if group_name.is_empty() {
-                String::new()
-            } else {
-                crate::naming::sanitize_filename(group_name)
-            };
-            if !clean_group_name.is_empty()
-                && !clean_group_name.eq_ignore_ascii_case(&components[0])
-            {
-                components.push(clean_group_name);
-            }
-        }
+        let components = result.components;
         if valid_archive_directories(&components) {
             let archive = ArchiveRoute {
                 category_dir: base.to_owned(),
@@ -283,19 +284,7 @@ pub(crate) async fn archive_group_root(
             }
         }
     }
-    category_dir.map_or_else(
-        || fallback.to_owned(),
-        |directory| {
-            if group_name.is_empty() {
-                directory
-            } else {
-                Path::new(&directory)
-                    .join(crate::naming::sanitize_filename(group_name))
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        },
-    )
+    category_dir.unwrap_or_else(|| fallback.to_owned())
 }
 
 impl CategoryRule {
@@ -434,31 +423,16 @@ pub(crate) async fn relocate_completed(p: &DownloadParams) -> Option<(String, i6
         }
         target = archive_target(&archive);
         route.archive = Some(archive);
-    } else if p.interceptor.has_archivers() {
-        match p
-            .interceptor
-            .archive_directories(crate::model::ArchiveContext {
-                file_name: row.file_name.clone(),
-                metadata: route.archive_metadata.clone(),
-                is_group: false,
-                header_hex: match read_archive_header_hex(
-                    &Path::new(&row.save_dir).join(&row.file_name),
-                )
-                .await
-                {
-                    Ok(header) => header,
-                    Err(error) => {
-                        crate::logger::report_warning(
-                            "category-route",
-                            "read archive classification header",
-                            &error,
-                        );
-                        None
-                    }
-                },
-            })
-            .await
-        {
+    }
+    if p.interceptor.has_archivers() {
+        let context = completed_archive_context(p, &row, route.archive_metadata.clone()).await;
+        match p.interceptor.archive_directories(context).await {
+            Ok(Some(result)) if !result.category.is_empty() => {
+                let directory = route.archive_categories.get(&result.category)?;
+                target.clone_from(directory);
+                route.archive = None;
+                route_changed = true;
+            }
             Ok(Some(result))
                 if valid_archive_directories(&result.components)
                     && (!result.legacy || category_dir.is_some()) =>
@@ -518,8 +492,34 @@ pub(crate) async fn relocate_completed(p: &DownloadParams) -> Option<(String, i6
     let notes = crate::intercept::ActivityNotes::of(p);
     // mux 降级留下独立音轨（DASH / HLS 音频组 / 轨对）时产物是两个文件：不拆散，整体
     // 留在原目录。无法确认是否存在时同样保守处理。
+    match p.db.load_cleanup_task(&p.task_id).await {
+        Ok(Some(task))
+            if !task.audio_partial_name.is_empty() || !task.audio_output_name.is_empty() =>
+        {
+            notes
+                .add("存在独立音轨文件，未移入分类目录".to_string())
+                .await;
+            return None;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            crate::logger::report_error(
+                "category-route",
+                "load audio ownership before move",
+                &error,
+            );
+            return None;
+        }
+    }
     let sidecar = crate::dash_downloader::build_audio_path(&src);
-    if tokio::fs::try_exists(&sidecar).await.unwrap_or(true) {
+    let has_artifacts = match p.db.load_task_artifacts(&p.task_id).await {
+        Ok(names) => !names.is_empty(),
+        Err(error) => {
+            crate::logger::report_warning("category-route", "load task artifacts", &error);
+            true
+        }
+    };
+    if has_artifacts || tokio::fs::try_exists(&sidecar).await.unwrap_or(true) {
         notes
             .add("存在独立音轨文件，未移入分类目录".to_string())
             .await;
@@ -663,6 +663,10 @@ pub(crate) async fn route_before_start(p: &mut DownloadParams) -> Result<(), cra
                 file_name: name.to_owned(),
                 metadata: route.archive_metadata.clone(),
                 is_group: !row.group_id.is_empty(),
+                phase: crate::model::ArchivePhase::Start,
+                created_date: creation_date(&row.created_at),
+                detected_type: None,
+                category_routing: true,
                 header_hex: None,
             })
             .await
@@ -800,7 +804,7 @@ pub(crate) fn valid_archive_folder(folder: &str) -> bool {
 
 /// 两个目录是否同一处：字面相同，或都存在且规范化后相同（大小写不敏感的文件系统、
 /// 符号链接、`..`）。同一目录内「移动」会被占名协议当成冲突而编号改名，必须先排除。
-async fn same_dir(a: &str, b: &str) -> bool {
+pub(crate) async fn same_dir(a: &str, b: &str) -> bool {
     if Path::new(a) == Path::new(b) {
         return true;
     }
@@ -953,7 +957,114 @@ async fn remove_staging(staging: &Path) {
     }
 }
 
+fn creation_date(timestamp: &str) -> String {
+    timestamp
+        .parse::<i64>()
+        .ok()
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .filter(|date| date.len() == 10)
+        .unwrap_or_default()
+}
+
+/// Decide a single selected BT file's destination; moving remains owned by the BT engine.
+#[cfg(all(feature = "bt", feature = "plugins"))]
+pub(crate) async fn bt_archive_target(
+    row: &crate::model::TaskInfo,
+    route: &CategoryRoute,
+    path: std::path::PathBuf,
+    interceptor: &dyn crate::intercept::TaskInterceptor,
+    cancel: CancellationToken,
+) -> Result<Option<String>, String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "BT archive file has no UTF-8 filename".to_owned())?;
+    let category = route.save_dir_for(name, &row.url, source_address(&row.origin_url, &row.url));
+    let mut context = crate::model::ArchiveContext {
+        file_name: name.to_owned(),
+        metadata: route.archive_metadata.clone(),
+        phase: crate::model::ArchivePhase::Complete,
+        created_date: creation_date(&row.created_at),
+        category_routing: true,
+        ..Default::default()
+    };
+    let facts = content::inspect(path, cancel)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    context.header_hex = facts.header_hex;
+    context.detected_type = facts.detected_type;
+    let Some(result) = interceptor.archive_directories(context).await? else {
+        return Ok(None);
+    };
+    if !result.category.is_empty() {
+        return Ok(route.archive_categories.get(&result.category).cloned());
+    }
+    if !valid_archive_directories(&result.components) || (result.legacy && category.is_none()) {
+        return Err("unsafe or inapplicable BT archive destination".to_owned());
+    }
+    let archive = ArchiveRoute {
+        category_dir: category.unwrap_or(&route.base_dir).to_owned(),
+        folder_name: if result.legacy {
+            result.components[0].clone()
+        } else {
+            String::new()
+        },
+        directories: if result.legacy {
+            Vec::new()
+        } else {
+            result.components
+        },
+        base_dir: route.base_dir.clone(),
+    };
+    ensure_archive_target(&archive)
+        .await
+        .map(Some)
+        .map_err(|error| format!("{error:#}"))
+}
+
+async fn completed_archive_context(
+    p: &DownloadParams,
+    row: &crate::model::TaskInfo,
+    metadata: Option<crate::model::ArchiveMetadata>,
+) -> crate::model::ArchiveContext {
+    let path = Path::new(&row.save_dir).join(&row.file_name);
+    let mut context = crate::model::ArchiveContext {
+        file_name: row.file_name.clone(),
+        metadata,
+        phase: crate::model::ArchivePhase::Complete,
+        created_date: creation_date(&row.created_at),
+        category_routing: true,
+        ..Default::default()
+    };
+    #[cfg(feature = "plugins")]
+    match content::inspect(path, p.cancel_token.clone()).await {
+        Ok(facts) => {
+            context.header_hex = facts.header_hex;
+            context.detected_type = facts.detected_type;
+        }
+        Err(error) => {
+            crate::logger::report_warning("category-route", "recognize archive content", &error);
+            crate::intercept::ActivityNotes::of(p)
+                .add(format!("未能识别文件内容，归档规则使用其余线索（{error}）"))
+                .await;
+        }
+    }
+    #[cfg(not(feature = "plugins"))]
+    match read_archive_header_hex(&path).await {
+        Ok(header) => context.header_hex = header,
+        Err(error) => {
+            crate::logger::report_warning("category-route", "read archive header", &error);
+            crate::intercept::ActivityNotes::of(p)
+                .add(format!("未能读取归档文件头（{error}）"))
+                .await;
+        }
+    }
+    context
+}
+
 /// Read at most 4 KiB from the finished file for signed rule matching.
+#[cfg(not(feature = "plugins"))]
 async fn read_archive_header_hex(path: &Path) -> Result<Option<String>, std::io::Error> {
     use tokio::io::AsyncReadExt;
 
@@ -979,6 +1090,15 @@ mod tests {
         ArchiveRoute, CategoryRoute, normalize_archive_directories, valid_archive_directories,
         valid_archive_folder,
     };
+
+    #[test]
+    fn archive_creation_date_is_utc_and_independent_of_completion_time() {
+        assert_eq!(super::creation_date("1582934400"), "2020-02-29");
+        assert_eq!(super::creation_date("1583020799"), "2020-02-29");
+        assert_eq!(super::creation_date("1583020800"), "2020-03-01");
+        assert_eq!(super::creation_date("invalid legacy value"), "");
+        assert_eq!(super::creation_date("9223372036854775807"), "");
+    }
 
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -1287,7 +1407,7 @@ mod tests {
         };
         let interceptor = crate::intercept::NoopInterceptor;
         let common = super::archive_group_root(
-            "/base/group",
+            "/base",
             "group",
             &[
                 ("a.mp4", "https://host/a.mp4"),
@@ -1299,12 +1419,9 @@ mod tests {
             &interceptor,
         )
         .await;
-        assert_eq!(
-            std::path::Path::new(&common),
-            std::path::Path::new("/video").join("group")
-        );
+        assert_eq!(common, "/video");
         let mixed = super::archive_group_root(
-            "/base/group",
+            "/base",
             "group",
             &[
                 ("a.mp4", "https://host/a.mp4"),
@@ -1316,7 +1433,7 @@ mod tests {
             &interceptor,
         )
         .await;
-        assert_eq!(mixed, "/base/group");
+        assert_eq!(mixed, "/base");
     }
     #[tokio::test]
     async fn archive_header_read_is_bounded_to_four_kibibytes() {
@@ -1327,6 +1444,14 @@ mod tests {
         tokio::fs::write(&path, vec![0xab; 4096 + 128])
             .await
             .expect("write header fixture");
+        #[cfg(feature = "plugins")]
+        let header =
+            super::content::inspect(path.clone(), tokio_util::sync::CancellationToken::new())
+                .await
+                .expect("read bounded archive content")
+                .header_hex
+                .expect("nonempty file header");
+        #[cfg(not(feature = "plugins"))]
         let header = super::read_archive_header_hex(&path)
             .await
             .expect("read bounded archive header")

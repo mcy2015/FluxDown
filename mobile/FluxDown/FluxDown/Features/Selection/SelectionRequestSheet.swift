@@ -5,8 +5,10 @@ import SwiftUI
 /// X1 BT 文件 / X2 HLS 画质 / X3 插件变体：引擎发起的选择请求（`02-downloads.md` §16）。
 ///
 /// - 请求从 `state.selections` 消失即关闭（含其它设备已答复）。
-/// - 倒计时按 `deadlineUnixMs` 与当前时间重算（`CountdownRing`），到 0 以 `defaultChoice` 答复。
-/// - X1 / X3 可取消（`.cancelled`，任务保持暂停）；X2 不可取消、不可划走。
+/// - 倒计时按 `deadlineUnixMs` 与当前时间重算（`CountdownRing`），到 0 以 `defaultChoice` 答复；
+///   无截止（`hasDeadline == false`）时不显示倒计时、不自动答复。
+/// - X1 取消 = 删除任务连同文件（同 GPUI，引擎撤回请求后 Sheet 关闭）；X3 取消答复 `.cancelled`，任务保持暂停；
+///   X2 不可取消、不可划走。
 /// - 下拉关闭 ≠ 取消：请求仍待处理，由根视图记入 `dismissedSelections`，下载页横幅可重新打开。
 struct SelectionRequestSheet: View {
     let requestId: String
@@ -63,8 +65,8 @@ private struct SelectionHost: View {
         let task = container.store.state.task(request.taskId)
         switch request.kind {
         #if FULL_FLAVOR
-        case let .bt(files):
-            BtSelectionView(request: request, files: files, task: task, resolver: resolver, close: { dismiss() })
+        case let .bt(files, _):
+            BtSelectionView(request: request, files: files, task: task, categories: container.store.state.categories, resolver: resolver, close: { dismiss() })
                 .id(request.requestId)
         case let .variant(options):
             VariantSelectionView(request: request, options: options, task: task, resolver: resolver, close: { dismiss() })
@@ -102,49 +104,92 @@ private func hlsLabel(height: Int64, bandwidth: Int64) -> String {
 #if FULL_FLAVOR
 // MARK: - X1 · BT 文件
 
+private let btMinimumSizes: [Int64] = [0, 10 << 20, 100 << 20, 1 << 30]
+
+/// Preset thresholds stay binary (10 << 20 …); only the suffix follows the display preference.
+private func btMinimumSizeLabel(_ size: Int64, units: FileSizeUnits) -> String {
+    let iec = units == .iec
+    switch size {
+    case 0: return L("btFilterAnySize")
+    case 1 << 30: return iec ? "1 GiB" : "1 GB"
+    default: return "\(size >> 20) \(iec ? "MiB" : "MB")"
+    }
+}
+
 private struct BtSelectionView: View {
     let request: SelectionRequest
     let files: [BtFile]
     let task: DownloadTask?
     let resolver: SelectionResolver
     let close: SelectionClose
+    private let categoryRules: [TaskCategory]
+    private let categoryByIndex: [Int32: String]
+    private let categoryCounts: [String: Int]
 
     @Environment(AppContainer.self) private var container
     @State private var timing: SelectionTiming
     @State private var tree: BtFolderNode
     @State private var sizes: [Int32: Int64]
-    @State private var initial: Set<Int32>
     @State private var selected: Set<Int32>
     @State private var collapsed: Set<String>
-    @State private var showDiscard = false
+    @State private var filtersExpanded = false
+    @State private var filterQuery = ""
+    @State private var filterCategories: Set<String> = []
+    @State private var minimumSize: Int64 = 0
+    /// 「名称」预填值（任务当前显示名）与输入；确认时经 `btNameOutcome` 只在改过时提交 `customName`。
+    @State private var initialName: String
+    @State private var name: String
 
-    init(request: SelectionRequest, files: [BtFile], task: DownloadTask?, resolver: SelectionResolver, close: @escaping SelectionClose) {
+    init(request: SelectionRequest, files: [BtFile], task: DownloadTask?, categories: [TaskCategory], resolver: SelectionResolver, close: @escaping SelectionClose) {
         self.request = request
         self.files = files
         self.task = task
         self.resolver = resolver
         self.close = close
+        let index = CategoryIndex(categories.isEmpty ? TaskCategory.builtin : categories)
+        let rules = index.ordered
+        let other = rules.first(where: \.isOther)
+        let fallback = TaskCategory.builtin.filter(\.isOther)
+        var seen = Set<String>()
+        categoryRules = (other == nil ? rules + fallback : rules).filter { seen.insert($0.id).inserted }
+        let otherID = other?.id ?? fallback.first?.id ?? "builtin_other"
+        let classified: [(Int32, String)] = files.count > 1 ? files.map { file in
+            let path = file.path
+            let separator = path.lastIndex(where: { $0 == "/" || $0 == "\\" })
+            let start = separator.map { path.index(after: $0) } ?? path.startIndex
+            return (file.index, index.categoryOfFileName(String(path[start...]))?.id ?? otherID)
+        } : []
+        categoryByIndex = Dictionary(classified, uniquingKeysWith: { first, _ in first })
+        categoryCounts = classified.reduce(into: [:]) { $0[$1.1, default: 0] += 1 }
         let root = buildBtTree(files)
         var defaults: [Int32] = []
-        if case let .bt(indices) = request.defaultChoice { defaults = indices }
+        if case let .bt(indices, _, _) = request.defaultChoice { defaults = indices }
         let start = initialBtSelection(files: files, defaultIndices: defaults)
         _timing = State(initialValue: SelectionTiming(request))
         _tree = State(initialValue: root)
         _sizes = State(initialValue: Dictionary(files.map { ($0.index, $0.size) }, uniquingKeysWith: { first, _ in first }))
-        _initial = State(initialValue: start)
         _selected = State(initialValue: start)
         _collapsed = State(initialValue: defaultCollapsedFolders(root, fileCount: files.count))
+        let displayName = task?.fileName ?? ""
+        _initialName = State(initialValue: displayName)
+        _name = State(initialValue: displayName)
     }
 
     private var selectedBytes: Int64 { selected.reduce(0) { $0 + (sizes[$1] ?? 0) } }
-    private var dirty: Bool { selected != initial }
     /// 只有清单里有目录时文件行才需要让出折叠箭头的位置（箭头 32 + 间距 8）；纯文件清单左对齐。
     private var chevronGutter: CGFloat {
         tree.children.contains { if case .folder = $0 { true } else { false } } ? 40 : 0
     }
 
     var body: some View {
-        let rows = flattenBtTree(tree, collapsed: collapsed)
+        let query = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtering = filtersExpanded && (!query.isEmpty || !filterCategories.isEmpty || minimumSize > 0)
+        let visibleFiles = filtering ? files.filter { file in
+            (minimumSize == 0 || file.size >= minimumSize)
+                && (filterCategories.isEmpty || categoryByIndex[file.index].map { filterCategories.contains($0) } == true)
+                && (query.isEmpty || file.path.lowercased().contains(query))
+        } : files
+        let rows = flattenBtTree(filtering ? buildBtTree(visibleFiles) : tree, collapsed: filtering ? [] : collapsed)
         let sizeText = Format.bytes(selectedBytes).description
         NavigationStack {
             List {
@@ -155,11 +200,32 @@ private struct BtSelectionView: View {
                         .textCase(nil)
                 }
                 Section {
+                    TextField(L("btFileColumnName"), text: $name)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                } header: {
+                    Text(L("btFileColumnName"))
+                        .textCase(nil)
+                }
+                if files.count > 1 {
+                    Section {
+                        DisclosureGroup(isExpanded: $filtersExpanded) {
+                            filterControls
+                        } label: {
+                            Text(L(filtersExpanded ? "btFilterHide" : "btFilterShow"))
+                        }
+                    }
+                }
+                Section {
+                    if filtering && rows.isEmpty {
+                        Text(L("btFilterNoMatches")).foregroundStyle(.secondary)
+                    }
                     ForEach(rows, id: \.id) { node in
-                        row(node)
+                        row(node, filtering: filtering)
                     }
                 } header: {
-                    toolbarRow(sizeText)
+                    toolbarRow(sizeText, visibleFiles: visibleFiles, filtering: filtering)
                 }
             }
             .listStyle(.insetGrouped)
@@ -167,15 +233,8 @@ private struct BtSelectionView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L("cancel"), systemImage: FluxSymbol.close) {
-                        if dirty { showDiscard = true } else { resolver.cancel(request, onSuccess: close) }
-                    }
-                    .alert(L("mobileSelectionDiscardTitle"), isPresented: $showDiscard) {
-                        Button(L("mobileDiscard"), role: .destructive) { resolver.cancel(request, onSuccess: close) }
-                        Button(L("mobileKeepEditing"), role: .cancel) {}
-                    } message: {
-                        Text(L("mobileSelectionDiscardMessage"))
-                    }
+                    // BT 取消 = 删除任务（同 GPUI / Web / Android，不弹「放弃选择」：那句文案承诺任务保持暂停）
+                    Button(L("cancel"), systemImage: FluxSymbol.close) { resolver.cancel(request, onSuccess: close) }
                 }
             }
             .toolbar {
@@ -183,7 +242,7 @@ private struct BtSelectionView: View {
                     Button {
                         resolver.resolve(
                             request,
-                            .bt(indices: selected.sorted()),
+                            .bt(indices: selected.sorted(), saveDir: nil, customName: btNameOutcome(initial: initialName, input: name)),
                             successToast: L("mobileDownloadStarted"),
                             userInitiated: true,
                             onSuccess: close
@@ -202,16 +261,53 @@ private struct BtSelectionView: View {
         .presentationDragIndicator(.visible)
     }
 
-    private func toolbarRow(_ sizeText: String) -> some View {
+    private var filterControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField(L("webSelectionFilterPlaceholder"), text: $filterQuery)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            ScrollView(.horizontal) {
+                HStack {
+                    ForEach(categoryRules, id: \.id) { category in
+                        if let count = categoryCounts[category.id] {
+                            let kind = category.id
+                            let active = filterCategories.contains(kind)
+                            Button {
+                                if active { filterCategories.remove(kind) } else { filterCategories.insert(kind) }
+                            } label: {
+                                Text("\(category.displayName) \(count)")
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .foregroundStyle(active ? Color.accentColor : Color.primary)
+                                    .background(active ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(active ? [.isSelected] : [])
+                        }
+                    }
+                }
+            }
+            Picker(L("btFilterMinSize"), selection: $minimumSize) {
+                ForEach(btMinimumSizes, id: \.self) { size in
+                    Text(btMinimumSizeLabel(size, units: container.appearance.fileSizeUnits)).tag(size)
+                }
+            }
+            .pickerStyle(.menu)
+        }
+    }
+
+    private func toolbarRow(_ sizeText: String, visibleFiles: [BtFile], filtering: Bool) -> some View {
         HStack {
-            Button(L("btFileSelectAll")) {
-                selected = Set(files.map(\.index))
+            Button(L(filtering ? "btFilterSelectVisible" : "btFileSelectAll")) {
+                selected.formUnion(visibleFiles.lazy.map(\.index))
                 FluxHaptic.selection.play()
             }
-            Button(L("deselectAll")) {
-                selected = []
+            .disabled(visibleFiles.isEmpty)
+            Button(L(filtering ? "btFilterClearVisible" : "deselectAll")) {
+                if filtering { selected.subtract(visibleFiles.lazy.map(\.index)) } else { selected.removeAll() }
                 FluxHaptic.selection.play()
             }
+            .disabled(visibleFiles.isEmpty)
             Spacer()
             Text(L("selectedCount", ["n": selected.count]) + " · " + sizeText)
                 .font(.footnote.monospacedDigit())
@@ -224,12 +320,12 @@ private struct BtSelectionView: View {
     }
 
     @ViewBuilder
-    private func row(_ node: BtNode) -> some View {
+    private func row(_ node: BtNode, filtering: Bool) -> some View {
         let indent = CGFloat(min(max(node.depth, 0), 4)) * 18
         switch node {
         case let .folder(folder):
             let state = btFolderState(folder, selected: selected)
-            let isCollapsed = collapsed.contains(folder.path)
+            let isCollapsed = !filtering && collapsed.contains(folder.path)
             HStack(spacing: 8) {
                 Button(isCollapsed ? L("mobileExpand") : L("mobileCollapse"), systemImage: "chevron.down") {
                     if isCollapsed { collapsed.remove(folder.path) } else { collapsed.insert(folder.path) }
@@ -241,6 +337,7 @@ private struct BtSelectionView: View {
                 .fluxAnimation(.snappy, value: isCollapsed)
                 .buttonStyle(.borderless)
                 .frame(minWidth: 32, minHeight: 44)
+                .disabled(filtering)
                 Button {
                     if state == .on { selected.subtract(folder.indices) } else { selected.formUnion(folder.indices) }
                     FluxHaptic.selection.play()

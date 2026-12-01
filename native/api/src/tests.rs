@@ -447,11 +447,17 @@ impl ApiHost for MockHost {
         })
     }
 
-    async fn create_task_group(&self, req: CreateGroupRequest) -> Result<String, ApiError> {
+    async fn create_task_group(
+        &self,
+        req: CreateGroupRequest,
+    ) -> Result<fluxdown_protocol::CreateGroupResponse, ApiError> {
         let mut inner = self.inner.lock().unwrap();
-        let id = inner.next_group_id.clone();
+        let group_id = inner.next_group_id.clone();
         inner.created_groups.push(req);
-        Ok(id)
+        Ok(fluxdown_protocol::CreateGroupResponse {
+            group_id,
+            task_id: String::new(),
+        })
     }
 
     async fn list_groups(&self) -> Result<Vec<GroupDto>, ApiError> {
@@ -490,6 +496,7 @@ impl ApiHost for MockHost {
 
 fn sample_task(id: &str, status: i32) -> TaskDto {
     TaskDto {
+        properties: Default::default(),
         task_id: id.to_string(),
         url: format!("https://example.com/{id}.zip"),
         file_name: format!("{id}.zip"),
@@ -505,6 +512,7 @@ fn sample_task(id: &str, status: i32) -> TaskDto {
         ignore_tls_errors: false,
         file_missing: false,
         completed_at: String::new(),
+        file_hash: String::new(),
         referrer: String::new(),
         group_id: String::new(),
         rss_source_id: String::new(),
@@ -522,6 +530,10 @@ fn sample_task(id: &str, status: i32) -> TaskDto {
         seed_time_limit_minutes: -2,
         seed_inactive_time_limit_minutes: -2,
         seed_upload_limit_bps: 0,
+        bt_sequential: false,
+        bt_first_last_pieces_first: false,
+        bt_download_limit_bps: 0,
+        bt_super_seeding: false,
     }
 }
 

@@ -28,12 +28,36 @@ object HostMethod {
     const val daemonTaskChangeUrl = "daemon.task.changeUrl"
     /** 修改任务线程数（`SetTaskSegmentsParams`），已下进度保留；完成或不存在的任务返回 `not-found`。 */
     const val daemonTaskSetSegments = "daemon.task.setSegments"
+    /** 切换 BT 选片（`SetTaskPiecePickingParams`）：省略的字段保持不变；非 BT 或不存在返回 `not-found`。 */
+    const val daemonTaskSetPiecePicking = "daemon.task.setPiecePicking"
     const val daemonTaskDelete = "daemon.task.delete"
     const val daemonTaskPauseAll = "daemon.task.pauseAll"
     const val daemonTaskResumeAll = "daemon.task.resumeAll"
     const val daemonTaskRescan = "daemon.task.rescan"
     const val daemonTaskSetSeedLimits = "daemon.task.setSeedLimits"
     const val daemonTaskVerify = "daemon.task.verify"
+    /** 已完成任务落盘文件的哈希（`{taskId, algorithm}` → `{fileHash}`），结果同时记入任务 `fileHash`。 */
+    const val daemonTaskHash = "daemon.task.hash"
+    /** eD2K 任务实况（`{taskId}` → `Ed2kStatusDto`）；非 eD2K 任务返回 `invalidArgument`。移动端暂不消费，列出仅为一一对应。 */
+    const val daemonTaskEd2kStatus = "daemon.task.ed2kStatus"
+    /** BT 任务的文件表（`{taskId}` → `BtFilesDto`，不含 padding 文件），详情页「文件」可见时轮询；非 BT 任务返回 `notFound`。 */
+    const val daemonTaskBtFiles = "daemon.task.btFiles"
+    /** 修改 BT 文件优先级（`{taskId, priorities: [{index, priority}]}`，部分更新）；已完成返回 `taskStateConflict`，全不下载返回 `invalidArgument`。 */
+    const val daemonTaskSetFilePriorities = "daemon.task.setFilePriorities"
+    /** 重命名 BT 任务内的单个文件（`{taskId, index, path}`）。移动端不提供入口，列出仅为一一对应。 */
+    const val daemonTaskRenameBtFile = "daemon.task.renameBtFile"
+    /** 强制重新校验未完成的 BT 任务（`{taskId}`）；已完成返回 `taskStateConflict`（改用 [daemonTaskVerify]）。 */
+    const val daemonTaskRecheck = "daemon.task.recheck"
+    /** 移动 BT 任务数据到新保存目录（`{taskId, saveDir}`）。移动端不提供入口，列出仅为一一对应。 */
+    const val daemonTaskMoveStorage = "daemon.task.moveStorage"
+    /** 任务级 BT 限速（`{taskId, downloadLimitBps?, uploadLimitBps?}`，缺省字段不变，`0` = 不限），立即生效。 */
+    const val daemonTaskSetBtLimits = "daemon.task.setBtLimits"
+    /** 超级做种开关（`{taskId, enabled}`）：完成（做种）后才实际生效，可提前设置。 */
+    const val daemonTaskSetSuperSeeding = "daemon.task.setSuperSeeding"
+    /** 添加 BT HTTP 源（移动端无入口，仅保持方法表一一对应）。 */
+    const val daemonTaskAddWebSeed = "daemon.task.addWebSeed"
+    /** 立即向 tracker 重新汇报（`{taskId}`）；任务不在运行返回 `taskStateConflict`。移动端暂不消费。 */
+    const val daemonTaskReannounce = "daemon.task.reannounce"
     /** 批量暂停 / 恢复（`{taskIds}`）：整批只推一次任务快照；未知 id 忽略，空列表为空操作。 */
     const val daemonTaskPauseMany = "daemon.task.pauseMany"
     const val daemonTaskResumeMany = "daemon.task.resumeMany"
@@ -75,8 +99,12 @@ object HostMethod {
     const val daemonSiteAuthMatch = "daemon.siteAuth.match"
     const val daemonRuntimeStats = "daemon.runtime.stats"
     const val daemonFsList = "daemon.fs.list"
+    const val daemonFsDefaultFileExists = "daemon.fs.defaultFileExists"
+    const val daemonNetInterfaces = "daemon.net.interfaces"
+    const val daemonNetMeasureRoutes = "daemon.net.measureRoutes"
     const val daemonRssListSources = "daemon.rss.listSources"
     const val daemonRssGetItems = "daemon.rss.getItems"
+    const val daemonRssGetImage = "daemon.rss.getImage"
     const val daemonRssCreateSource = "daemon.rss.createSource"
     const val daemonRssUpdateSource = "daemon.rss.updateSource"
     const val daemonRssDeleteSource = "daemon.rss.deleteSource"
@@ -129,6 +157,8 @@ object HostMethod {
     const val daemonCdnConfigApply = "daemon.cdnConfig.apply"
     const val daemonEgressPlan = "daemon.egress.plan"
     const val daemonBtTrackerSubscriptionRefresh = "daemon.bt.trackerSubscription.refresh"
+    /** BT 监听端口与端口映射实况（无参 → `BtPortStatusDto`），设置页「连接」页签可见时每 5 秒轮询。 */
+    const val daemonBtPortStatus = "daemon.bt.portStatus"
     const val daemonBtGuardState = "daemon.bt.guard.state"
     const val daemonBtGuardEntriesList = "daemon.bt.guard.entries.list"
     const val daemonBtGuardEntriesAdd = "daemon.bt.guard.entries.add"
@@ -136,11 +166,16 @@ object HostMethod {
     const val daemonBtGuardEventsList = "daemon.bt.guard.events.list"
     const val daemonBtGuardExport = "daemon.bt.guard.export"
     const val daemonBtGuardFilterSourcesRefresh = "daemon.bt.guard.filterSources.refresh"
+    const val daemonBtGuardCloudRefresh = "daemon.bt.guard.cloud.refresh"
     /** 仅 agent 内部调用（已验签云名单整层替换）；UI 不得使用，原生桥通用通道会拒绝。 */
     const val daemonBtGuardCloudApply = "daemon.bt.guard.cloud.apply"
     /** 仅 agent 内部调用（弹出待上报证据）；UI 不得使用，原生桥通用通道会拒绝。 */
     const val daemonBtGuardEvidenceDrain = "daemon.bt.guard.evidence.drain"
     const val daemonEd2kServerSubscriptionRefresh = "daemon.ed2k.serverSubscription.refresh"
+    /** 立即刷新 Kad 节点（nodes.dat）订阅（无参 → `Ed2kNodesSubRefreshResponse`）。慢方法。 */
+    const val daemonEd2kNodesSubscriptionRefresh = "daemon.ed2k.nodesSubscription.refresh"
+    /** HighID / LowID 检测（无参 → `Ed2kNetworkDto`）。慢方法（可达 ~30 s）。 */
+    const val daemonEd2kIdCheck = "daemon.ed2k.idCheck"
     const val daemonDiagnosticsDescribe = "daemon.diagnostics.describe"
     const val daemonDiagnosticsPrepareLogExport = "daemon.diagnostics.prepareLogExport"
     /** Doctor 动态探测：在 daemon 进程内真实写入各下载目录 / 数据目录并运行外部组件， 验证下载链路实际拥有的权限（agent 只读配置判断不出 TCC、只读挂载、隔离属性等）。 */
@@ -190,6 +225,26 @@ object HostMethod {
     const val agentSyncNow = "agent.sync.now"
     /** `SyncLocalOnlyParams` → `SyncStatusDto`：把同步目录键设为本设备专属 / 恢复同步。 */
     const val agentSyncSetLocalOnly = "agent.sync.setLocalOnly"
+    /** 无参 → `SyncStatusDto`：确认当前同步目录代次；第 2 代新项随后按各自默认范围参与同步。 */
+    const val agentSyncAckGeneration = "agent.sync.ackGeneration"
+    /** 无参 → `SyncScopeDto`：同步范围树（组 → 项 → 成员），不含设置值。旧主机没有此方法（`Unsupported`）→ 回退内置分组表。 */
+    const val agentSyncScope = "agent.sync.scope"
+    /** `SyncCollectionPolicyParams` → `SyncStatusDto`：集合的入站 / 删除策略。 */
+    const val agentSyncSetCollectionPolicy = "agent.sync.setCollectionPolicy"
+    /** 无参 → `Vec<SyncPendingDto>`：待处理项（待补填凭据、等待授权、需要插件、新增成员、批量删除待确认）。 */
+    const val agentSyncPending = "agent.sync.pending"
+    /** `SyncAcceptPendingParams` → `SyncStatusDto`：处理一条待处理项（补填值 / 确认 / 批量删除动作）。 */
+    const val agentSyncAcceptPending = "agent.sync.acceptPending"
+    /** `SyncPendingIdParams` → `SyncStatusDto`：忽略一条待处理项（成员改为本机专属）。 */
+    const val agentSyncDismissPending = "agent.sync.dismissPending"
+    /** `SyncBulkParams` → `SyncBulkPlanDto`：以本机覆盖云端；`dryRun` 只返回清单。 */
+    const val agentSyncOverwriteCloud = "agent.sync.overwriteCloud"
+    /** `SyncBulkParams` → `SyncBulkPlanDto`：以云端恢复本机；`dryRun` 只返回清单。 */
+    const val agentSyncRestoreFromCloud = "agent.sync.restoreFromCloud"
+    /** 无参 → `Vec<SyncHistoryEntryDto>`：最近应用到本机的云端变更（最多 100 条，不含值）。 */
+    const val agentSyncHistory = "agent.sync.history"
+    /** `SyncHistoryRevertParams` → `SyncStatusDto`：撤销一条变更记录。 */
+    const val agentSyncRevert = "agent.sync.revert"
     /** FluxCloud 服务地址读取；正式构建 `editable=false`，地址恒为构建期固定值。 */
     const val agentCloudEndpointGet = "agent.cloud.endpointGet"
     /** 仅调试构建可用：覆盖/恢复 FluxCloud 服务地址，立即生效。 */
@@ -197,6 +252,8 @@ object HostMethod {
     const val agentRemoteList = "agent.remote.list"
     const val agentRemoteDispatch = "agent.remote.dispatch"
     const val agentRemoteCommand = "agent.remote.command"
+    /** `RemoteCommandManyParams` → `RemoteCommandManyResult`：对多个远程任务执行同一动作（需 `agent.remoteBatch` 能力）。 */
+    const val agentRemoteCommandMany = "agent.remote.commandMany"
     /** 局域网直连（L1）：展示本机配对码并开始广播 → `LinkPairingCodeDto`。 */
     const val agentLinkPairingCode = "agent.link.pairingCode"
     /** 停止展示配对码 / 停止配对广播。 */
@@ -248,6 +305,12 @@ object HostMethod {
     const val agentPlatformAppIconImage = "agent.platform.appIconImage"
     /** 为桌面界面进程现有窗口补设应用图标；仅桌面，移动端不使用。 */
     const val agentPlatformSyncWindowIcons = "agent.platform.syncWindowIcons"
+    /** 确认 Windows 托盘下载提示；移动端不使用。 */
+    const val agentPlatformAckTrayDownloads = "agent.platform.ackTrayDownloads"
+    /** 本机浏览器扩展安装状态；仅桌面，移动端不使用。 */
+    const val agentPlatformBrowserExtensionStatus = "agent.platform.browserExtensionStatus"
+    /** 为本机浏览器安装 FluxDown 扩展；仅桌面，移动端不使用。 */
+    const val agentPlatformInstallBrowserExtension = "agent.platform.installBrowserExtension"
     /** 由 agent 在本机播放一次提示音偏好值；仅桌面，移动端不使用。 */
     const val agentSoundPreview = "agent.sound.preview"
     const val agentCaptureSubmit = "agent.capture.submit"
@@ -269,7 +332,7 @@ object HostMethod {
     const val agentUpdateDownload = "agent.update.download"
     const val agentUpdateInstall = "agent.update.install"
     const val agentUpdateCancel = "agent.update.cancel"
-    /** 完成后关机：`{delaySecs}`；无活跃任务时拒绝（`InvalidArgument`）。 */
+    /** 定时关机 / 睡眠：`{delaySecs, action}` → `{armed}`；没有任务时立即倒计时，`delaySecs = 0` 仅有任务时受理。 */
     const val agentPowerArm = "agent.power.arm"
     const val agentPowerDisarm = "agent.power.disarm"
     const val agentCloudNotifyGet = "agent.cloudNotify.get"
@@ -285,6 +348,21 @@ object HostMethod {
     const val agentCloudNotifyDeliveries = "agent.cloudNotify.deliveries"
     const val agentCloudNotifySendEmailCode = "agent.cloudNotify.sendEmailCode"
     const val agentCloudNotifyVerifyEmail = "agent.cloudNotify.verifyEmail"
+    const val agentAssistantGet = "agent.assistant.get"
+    const val agentAssistantRefresh = "agent.assistant.refresh"
+    const val agentAssistantSessions = "agent.assistant.sessions"
+    const val agentAssistantSession = "agent.assistant.session"
+    const val agentAssistantDeleteSession = "agent.assistant.deleteSession"
+    const val agentAssistantClearSessions = "agent.assistant.clearSessions"
+    const val agentAssistantAsk = "agent.assistant.ask"
+    const val agentAssistantCancel = "agent.assistant.cancel"
+    const val agentAssistantConfirm = "agent.assistant.confirm"
+    const val agentAssistantRate = "agent.assistant.rate"
+    const val agentAssistantConfirmIssue = "agent.assistant.confirmIssue"
+    const val agentAssistantDiscardIssue = "agent.assistant.discardIssue"
+    const val agentAssistantRenameSession = "agent.assistant.renameSession"
+    const val agentAssistantExportSession = "agent.assistant.exportSession"
+    const val agentAssistantAttachment = "agent.assistant.attachment"
     const val serviceEvent = "service.event"
 }
 
@@ -304,6 +382,8 @@ object HostCapability {
     const val agentAuth = "agent.auth"
     const val agentSync = "agent.sync"
     const val agentRemoteTasks = "agent.remoteTasks"
+    /** 主机支持 `agent.remote.commandMany` 与 `remoteTaskGone` 错误原因。 */
+    const val agentRemoteBatch = "agent.remoteBatch"
     const val agentBilling = "agent.billing"
     const val agentReferrals = "agent.referrals"
     const val agentDeviceLink = "agent.deviceLink"

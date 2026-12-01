@@ -110,6 +110,37 @@ body {
   line-height: 1.5;
 }
 
+/* 设置分组：组标题隔开不同语义的设置行 */
+.opt-group {
+  margin-top: 36px;
+}
+
+.opt-group:first-of-type {
+  margin-top: 16px;
+}
+
+.opt-group-head {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--fd-border-strong);
+}
+
+.opt-group-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.opt-group-desc {
+  margin: 4px 0 0;
+  color: var(--fd-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.opt-group > .opt-row:last-child {
+  border-bottom: none;
+}
+
 /* 设置行：左侧标题 + 说明，右侧控件 */
 .opt-row {
   display: flex;
@@ -713,6 +744,49 @@ body {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   white-space: pre;
+}
+
+/* 各插件卡片列宽一致；每行只放摘要，完整规则进详情弹窗 */
+.opt-ps-table {
+  table-layout: fixed;
+  min-width: 480px;
+}
+
+.opt-ps-col-script {
+  width: 40%;
+}
+
+.opt-ps-col-actions {
+  width: 88px;
+}
+
+.opt-ps-sites {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fd-text-secondary);
+}
+
+.opt-ps-detail {
+  margin: 0;
+}
+
+.opt-ps-detail dt {
+  margin-bottom: 4px;
+  color: var(--fd-text-secondary);
+  font-size: 12px;
+}
+
+.opt-ps-detail dd {
+  margin: 0 0 14px;
+}
+
+.opt-ps-detail dd:last-child {
+  margin-bottom: 0;
+}
+
+.opt-ps-matches-tall {
+  max-height: 50vh;
 }
 
 /* ===== 窄屏（手机 / 窄窗口）：侧栏变顶栏，设置行上下堆叠 ===== */

@@ -53,6 +53,7 @@ import androidx.compose.ui.res.stringResource
 import com.fluxdown.app.R
 import com.fluxdown.app.actions.LocalTaskActions
 import com.fluxdown.app.actions.TaskActions
+import com.fluxdown.app.diag.AppDiagnostics
 import com.fluxdown.app.feature.devices.DevicesScreen
 import com.fluxdown.app.feature.devices.AddHostSheet
 import com.fluxdown.app.feature.devices.AddDeviceSheet
@@ -117,6 +118,7 @@ import com.fluxdown.fluxui.material.fluxBackdropSource
 import com.fluxdown.fluxui.overlay.FluxOverlayHost
 import com.fluxdown.fluxui.overlay.FluxPortalHost
 import com.fluxdown.fluxui.overlay.FluxPortalState
+import com.fluxdown.fluxui.overlay.FluxToastKind
 import com.fluxdown.fluxui.overlay.LocalFluxPortal
 import com.fluxdown.fluxui.overlay.LocalFluxOverlays
 import com.fluxdown.fluxui.overlay.LocalSwipeRevealCoordinator
@@ -124,10 +126,6 @@ import com.fluxdown.fluxui.overlay.rememberFluxOverlayState
 import com.fluxdown.fluxui.overlay.rememberSwipeRevealCoordinator
 import com.fluxdown.fluxui.theme.FluxTheme
 import com.fluxdown.fluxui.theme.FluxWindowClass
-
-/** 详情栏宽度（§13.2）：medium 344 / expanded 460；Rail 272。 */
-private val DetailPaneMedium = 344.dp
-private val DetailPaneExpanded = 460.dp
 
 /**
  * 全局舞台（取代 Material Scaffold）：纯色画布 + 颗粒 + 页面栈 → 坞 / 球（或 Rail）→
@@ -141,6 +139,15 @@ fun AppShell() {
     val context = LocalContext.current
     val backdrop = remember { FluxBackdrop() }
     val overlays = rememberFluxOverlayState()
+    LaunchedEffect(container, overlays) {
+        container.hostSelection.restoreLastHost()?.let { name ->
+            val boundaries = android.icu.text.BreakIterator.getCharacterInstance()
+            boundaries.setText(name)
+            val end = boundaries.next(20)
+            val label = if (end in 0 until name.length) name.substring(0, end) + "…" else name
+            overlays.toast(context.str(R.string.hostRestoreFailed, "name" to label), FluxToastKind.Warn)
+        }
+    }
     val swipe = rememberSwipeRevealCoordinator()
     val scope = rememberCoroutineScope()
     val haptics = FluxTheme.haptics
@@ -171,6 +178,8 @@ fun AppShell() {
         // 仍在等待的 fileExists 询问：回到前台重新弹出（含点通知进入）
         nav.reopenFileConflicts()
     }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { AppDiagnostics.refreshSharedLogStatus() }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { AppDiagnostics.publishSharedLogs() }
     // 本机有活跃 / 排队任务 → 前台服务（dataSync）；首次下载时请求通知权限
     DownloadServiceEffect()
     val portal = remember { FluxPortalState() }
@@ -202,10 +211,7 @@ fun AppShell() {
                     // 需要真模糊的页内浮层（读数条等）由页面自建局部背景源，页内 Sheet 经 FluxPortal 传送到浮层层。
                     CompositionLocalProvider(LocalFluxBackdrop provides null) {
                         FluxCanvas(modifier = Modifier.fillMaxSize()) {
-                            when (windowClass) {
-                                FluxWindowClass.Expanded -> ExpandedStage(pagingBlocked)
-                                else -> CompactStage(paned = windowClass == FluxWindowClass.Medium, pagingBlocked = pagingBlocked)
-                            }
+                            Stage(windowClass, pagingBlocked)
                         }
                     }
                     StatusScrim()
@@ -243,28 +249,23 @@ private fun BoxScope.StatusScrim() {
 /** 页面栈只包含推入深度与路由；根标签由同一个 Pager 保持，不重建页面栈。 */
 private data class PageKey(val depth: Int, val route: Route?)
 
-/** compact / medium：顶层页 + 推入页；medium 档任务详情进右栏（不做推入）。 */
+/** 单栏、列表 + 详情、Rail + 列表 + 详情共享同一页面栈，窗口改尺寸时保留页面状态。 */
 @Composable
-private fun CompactStage(paned: Boolean, pagingBlocked: Boolean) {
+private fun Stage(windowClass: FluxWindowClass, pagingBlocked: Boolean) {
     val nav = LocalNavigator.current
     val top = nav.top
-    val paneTask = (top as? Route.TaskDetail)?.takeIf { paned && nav.tab == AppTab.Downloads }
+    val expanded = windowClass == FluxWindowClass.Expanded
+    val paneWidth = if (nav.tab == AppTab.Downloads) windowClass.detailPaneWidth else 0.dp
+    val paneTask = (top as? Route.TaskDetail)?.takeIf { paneWidth > 0.dp }
     Row(Modifier.fillMaxSize()) {
-        PageStack(Modifier.weight(1f).fillMaxHeight(), if (paneTask != null) null else top, expanded = false, pagingBlocked = pagingBlocked)
-        if (paned && nav.tab == AppTab.Downloads) DetailPane(paneTask?.taskId, DetailPaneMedium)
-    }
-}
-
-/** expanded：Rail 272 | 列表 | 详情 460（PC 三栏心智）。 */
-@Composable
-private fun ExpandedStage(pagingBlocked: Boolean) {
-    val nav = LocalNavigator.current
-    val top = nav.top
-    val paneTask = (top as? Route.TaskDetail)?.takeIf { nav.tab == AppTab.Downloads }
-    Row(Modifier.fillMaxSize()) {
-        AppRail()
-        PageStack(Modifier.weight(1f).fillMaxHeight(), if (paneTask != null) null else top, expanded = true, pagingBlocked = pagingBlocked)
-        if (nav.tab == AppTab.Downloads) DetailPane(paneTask?.taskId, DetailPaneExpanded)
+        if (expanded) AppRail()
+        PageStack(
+            Modifier.weight(1f).fillMaxHeight(),
+            if (paneTask != null) null else top,
+            expanded = expanded,
+            pagingBlocked = pagingBlocked,
+        )
+        if (paneWidth > 0.dp) DetailPane(paneTask?.taskId, paneWidth)
     }
 }
 
@@ -461,9 +462,10 @@ private fun BoxScope.BottomChrome(failed: Boolean, orb: FluxOrbState) {
     val density = LocalDensity.current
     val navInset = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
-    val medium = FluxTheme.windowClass == FluxWindowClass.Medium
+    val mediumDownloads = FluxTheme.windowClass == FluxWindowClass.Medium && nav.tab == AppTab.Downloads
+    val detailWidth = if (mediumDownloads) FluxWindowClass.Medium.detailPaneWidth else 0.dp
     val bottom = navInset + 8.dp
-    val pushed = nav.stack.isNotEmpty() && !(medium && nav.top is Route.TaskDetail && nav.tab == AppTab.Downloads)
+    val pushed = nav.stack.isNotEmpty() && !(mediumDownloads && nav.top is Route.TaskDetail)
     val hidden = imeVisible || pushed || nav.searchOpen
     val pasteLabel = str(R.string.mobileOrbPaste)
 
@@ -471,7 +473,7 @@ private fun BoxScope.BottomChrome(failed: Boolean, orb: FluxOrbState) {
         Modifier
             .align(Alignment.BottomCenter)
             .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, bottom = bottom)
+            .padding(start = 16.dp, end = 16.dp + detailWidth, bottom = bottom)
             .height(FluxTheme.space.dockHeight),
     ) {
         FluxDock(

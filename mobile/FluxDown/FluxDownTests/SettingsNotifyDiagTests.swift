@@ -19,7 +19,7 @@ struct NotificationTrackerTests {
     }
 
     private static func selection(_ id: String) -> SelectionRequest {
-        SelectionRequest(requestId: id, taskId: "t-\(id)", kind: .bt([]), defaultChoice: .cancelled, deadlineUnixMs: 0)
+        SelectionRequest(requestId: id, taskId: "t-\(id)", kind: .bt([], saveDir: ""), defaultChoice: .cancelled, deadlineUnixMs: 0)
     }
 
     private static let now: Int64 = 1_760_000_000
@@ -198,7 +198,8 @@ struct NotificationPlanTests {
         #expect(NotificationIntent.parse(actionIdentifier: NotificationIDs.actionShare, userInfo: task) == .shareTask(taskId: "t", hostID: "h"))
         #expect(NotificationIntent.parse(actionIdentifier: tap, userInfo: request) == .openSelection(requestId: "r", hostID: "h"))
         #expect(NotificationIntent.parse(actionIdentifier: NotificationIDs.actionUseDefault, userInfo: request) == .resolveDefault(requestId: "r", hostID: "h"))
-        #expect(NotificationIntent.parse(actionIdentifier: tap, userInfo: [NotificationIDs.keyHost: "h"]) == .openDownloads)
+        #expect(NotificationIntent.parse(actionIdentifier: tap, userInfo: [NotificationIDs.keyHost: "h"]) == .openDownloads(hostID: "h"))
+        #expect(NotificationIntent.parse(actionIdentifier: tap, userInfo: [:]) == .openDownloads(hostID: ""))
         #expect(NotificationIntent.parse(actionIdentifier: NotificationIDs.actionShare, userInfo: [:]) == nil)
         #expect(NotificationIntent.parse(actionIdentifier: UNNotificationDismissActionIdentifier, userInfo: task) == nil)
     }

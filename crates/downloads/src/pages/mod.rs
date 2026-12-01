@@ -1,3 +1,4 @@
+mod download_name;
 pub mod downloads;
 pub mod file_conflict;
 pub mod group_detail;
@@ -8,8 +9,11 @@ pub mod queue_manager;
 pub(crate) mod seed_local;
 pub mod selection;
 pub(crate) mod task_bt_guard_evidence;
+pub(crate) mod task_bt_ops;
 pub(crate) mod task_copy;
 pub mod task_detail;
 pub(crate) mod task_edit;
+pub(crate) mod task_properties;
 pub(crate) mod task_torrent_share;
 pub(crate) mod task_verify;
+pub(crate) mod user_agent_presets;

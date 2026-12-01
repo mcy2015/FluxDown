@@ -20,7 +20,9 @@ use crate::model::cloud_notify::{
 use crate::sections::cloud_push::{self, CloudPage};
 use crate::sections::{SectionContext, webhook};
 use crate::store::{SettingsErrorKind, SettingsStore};
-use crate::ui::{CONTENT_PADDING_LEFT, CONTENT_PADDING_RIGHT, meta_text, page_heading};
+use crate::ui::{
+    CONTENT_PADDING_LEFT, CONTENT_PADDING_RIGHT, field_layout_of, meta_text, page_heading,
+};
 
 /// 宿主 / 页面内的窗口动作回调。
 pub type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -234,6 +236,8 @@ impl Render for PushView {
                 let ctx = SectionContext {
                     store: &self.store,
                     translator: &translator,
+                    open_update_prompt: None,
+                    open_account: None,
                 };
                 // 云端关闭时没有可切换的目标，空态不显示「改用云端推送」。
                 let try_cloud: Option<WindowAction> = show_try_cloud(cloud_on).then(|| {
@@ -249,12 +253,13 @@ impl Render for PushView {
                     webhook::endpoints_group(&ctx, try_cloud, cx),
                     webhook::delivery_log_group(&ctx, cx),
                 ];
+                let layout = field_layout_of(&sections, window, cx);
                 v_flex()
                     .w_full()
                     .gap(tokens.spacing.lg)
                     .children(sections.iter().enumerate().map(|(index, section)| {
                         section
-                            .render("webhooks", index, window, cx)
+                            .render("webhooks", index, layout, window, cx)
                             .into_any_element()
                     }))
                     .into_any_element()

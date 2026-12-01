@@ -6,17 +6,25 @@ import Testing
 struct PreferencesProtocolTests {
     // MARK: - 同步目录
 
-    @Test func syncCatalogMirrorsSeventySevenSpecs() {
-        // iOS 镜像 77 项：49 个 daemon 键（含 19 个 `bt.guard.*`）+ 27 个偏好 / agent 键 + 集合范围键 `appearance.custom_themes`
-        // （Rust 目录 79 项，多出的 `ui.show_activity_account` 与 `appearance.file_icon_pack` 是 GPUI / Web 专属，
-        // iOS 尚未镜像）。
-        #expect(SettingsCatalog.daemonSyncNames.count == 49)
-        #expect(SettingsCatalog.syncedPreferenceKeys.count == 27)
-        #expect(SettingsCatalog.daemonSyncNames.count + SettingsCatalog.syncedPreferenceKeys.count + 1 == 77)
+    @Test func syncCatalogMirrorsGenerationTwoSpecs() {
+        // iOS 镜像 129 项：92 个 daemon 键（含 20 个 `bt.guard.*` 与 40 个第 2 代键）+ 36 个偏好 / agent 键（含 9 个第 2 代键）
+        // + 集合范围键 `appearance.custom_themes`（Rust 目录 132 项，多出的 `ui.show_activity_account`、
+        // `appearance.file_icon_pack` 等是 GPUI / Web 专属，iOS 尚未镜像）。
+        #expect(SettingsCatalog.daemonSyncNames.count == 92)
+        #expect(SettingsCatalog.syncedPreferenceKeys.count == 36)
+        #expect(SettingsCatalog.daemonSyncNames.count + SettingsCatalog.syncedPreferenceKeys.count + 1 == 129)
+        #expect(SettingsCatalog.syncNameToDaemonKey["proxy.rules"] == "proxy_rules")
         #expect(SettingsCatalog.syncedPreferenceKeys.contains("custom_categories"))
         #expect(!SettingsCatalog.syncedPreferenceKeys.contains(SettingsCatalog.customThemesScopeKey))
         #expect(SettingsCatalog.syncNameToDaemonKey["download.max_concurrent_tasks"] == "max_concurrent_tasks")
-        #expect(SettingsCatalog.syncNameToDaemonKey.count == 49)
+        #expect(SettingsCatalog.syncNameToDaemonKey.count == 92)
+        #expect(SettingsCatalog.syncNameToDaemonKey["bt.piece_order"] == "bt_piece_order")
+        #expect(SettingsCatalog.syncNameToDaemonKey["bt.first_last_pieces_first"] == "bt_first_last_pieces_first")
+        for key in ["ed2k_nodes_dat_count", "ed2k_nodes_dat_updated_at"] {
+            #expect(SettingsCatalog.field(key)?.kind == .readOnly, "\(key)")
+            #expect(!SettingsCatalog.isSynced(key), "\(key)")
+        }
+        #expect(!SettingsCatalog.isSynced("ed2k_nodes_dat_url"))
     }
 
     @Test func everySyncedDaemonKeyIsAWritableDaemonField() throws {
@@ -30,8 +38,12 @@ struct PreferencesProtocolTests {
     @Test func syncedMarkerFollowsTheCatalog() {
         #expect(SettingsCatalog.isSynced("max_concurrent_tasks"))
         #expect(SettingsCatalog.isSynced("bt_seed_time_limit_minutes"))
-        #expect(!SettingsCatalog.isSynced("bt_seed_time_limit_unit")) // 单位键仅本机
-        #expect(!SettingsCatalog.isSynced("upload_limit_bytes"))
+        #expect(SettingsCatalog.isSynced("bt_seed_time_limit_unit")) // 第 2 代：默认同步
+        #expect(SettingsCatalog.isSynced("upload_limit_bytes"))
+        #expect(SettingsCatalog.isSynced("desktop.notify_on_fail"))
+        #expect(!SettingsCatalog.isSynced("proxy_mode")) // 第 2 代默认本机专属：不标 ☁︎
+        #expect(!SettingsCatalog.isSynced("bt_max_connections"))
+        #expect(!SettingsCatalog.isSynced("desktop.shortcuts.app"))
         #expect(!SettingsCatalog.isSynced("bt_port_start"))
         #expect(SettingsCatalog.isSynced("download.keep_awake"))
         #expect(SettingsCatalog.isSynced("ui.show_activity_rss"))
@@ -40,6 +52,14 @@ struct PreferencesProtocolTests {
         #expect(!SettingsCatalog.isSynced("analytics_enabled"))
         #expect(SettingsCatalog.isSynced("custom_categories"))
         #expect(SettingsCatalog.isSynced("appearance.custom_themes.nord"))
+    }
+
+    @Test func silentDownloadAndAutoCategoryArePreferenceFields() {
+        #expect(SettingsCatalog.field("download.silent_download")?.store == .preference)
+        #expect(SettingsCatalog.defaultWire("download.silent_download") == "false")
+        #expect(SettingsCatalog.field("download.silent_auto_category")?.store == .preference)
+        #expect(SettingsCatalog.defaultWire("download.silent_auto_category") == "true")
+        #expect(!SettingsCatalog.isSynced("download.silent_auto_category"))
     }
 
     // MARK: - 写入路由
@@ -61,16 +81,84 @@ struct PreferencesProtocolTests {
         #expect(plan.syncedDaemonKeys["download.max_concurrent_tasks"] == "max_concurrent_tasks")
     }
 
+    @Test func generationTwoDaemonKeysUseDaemonConfigPatchOnLegacyHosts() throws {
+        // 旧主机的目录没有第 2 代键：走偏好通道会被存成本机偏好而不写 daemon，所以改走 `daemon.config.patch`；
+        // 第 1 代键仍走偏好通道。
+        let plan = try SettingsWritePlan.make(
+            ["proxy_mode": "manual", "upload_limit_bytes": "0", "max_concurrent_tasks": "8"], legacySyncCatalog: true
+        ).get()
+        #expect(plan.daemon == ["proxy_mode": "manual", "upload_limit_bytes": "0"])
+        #expect(plan.syncedPreferences == ["download.max_concurrent_tasks": .int(8)])
+        #expect(plan.syncedDaemonKeys == ["download.max_concurrent_tasks": "max_concurrent_tasks"])
+    }
+
     @Test func nonSyncedDaemonKeysUseDaemonConfigPatch() throws {
         let plan = try SettingsWritePlan.make([
-            "upload_limit_bytes": "0", "file_exists_behavior": " skip ", "bt_port_start": "6900",
-            "proxy_mode": "manual", "bt_seed_time_limit_unit": "hours", "default_save_dir": " /a/b ",
+            "bt_port_start": "6900", "default_save_dir": " /a/b ", "log_max_size_mb": "20",
+            "proxy_password": " pw ", "bt_i2p_sam_port": "7657",
         ]).get()
         #expect(plan.syncedPreferences.isEmpty && plan.localPreferences.isEmpty)
         #expect(plan.daemon == [
-            "upload_limit_bytes": "0", "file_exists_behavior": "skip", "bt_port_start": "6900",
-            "proxy_mode": "manual", "bt_seed_time_limit_unit": "hours", "default_save_dir": "/a/b",
+            "bt_port_start": "6900", "default_save_dir": "/a/b", "log_max_size_mb": "20",
+            "proxy_password": "pw", "bt_i2p_sam_port": "7657",
         ])
+    }
+
+    @Test func generationTwoDaemonKeysRouteThroughPreferencesWithTypedValues() throws {
+        // 同步目录里的第 2 代 daemon 键（含默认本机专属项）必须走 `agent.preferences.patch`，值按 daemon 配置类型：
+        // bool → JSON bool，整数 → 数字，枚举 / 文本 → 字符串（`proxy_port` 是文本）。
+        let plan = try SettingsWritePlan.make([
+            "upload_limit_bytes": "0", "file_exists_behavior": " skip ", "dedup_same_url": "1",
+            "completed_record_retention_days": "7", "hash_algorithm": "sha1",
+            "component_mirror_base": " https://gh.example.com/ ", "bt_mse_mode": "forced",
+            "bt_seed_time_limit_unit": "hours", "bt_max_connections": "200",
+            "proxy_mode": "manual", "proxy_port": "8080", "proxy_host": " 127.0.0.1 ", "proxy_protocol_bt": "", "proxy_rules": "[]",
+        ]).get()
+        #expect(plan.daemon.isEmpty && plan.localPreferences.isEmpty)
+        #expect(plan.syncedPreferences == [
+            "download.upload_limit_bytes": .int(0),
+            "download.file_exists_behavior": .string("skip"),
+            "download.dedup_same_url": .bool(true),
+            "download.completed_record_retention_days": .int(7),
+            "download.hash_algorithm": .string("sha1"),
+            "general.component_mirror_base": .string("https://gh.example.com"),
+            "bt.mse_mode": .string("forced"),
+            "bt.seed_time_limit_unit": .string("hours"),
+            "bt.max_connections": .int(200),
+            "proxy.mode": .string("manual"),
+            "proxy.port": .string("8080"),
+            "proxy.host": .string("127.0.0.1"),
+            "proxy.protocol_bt": .string(""),
+            "proxy.rules": .string("[]"),
+        ])
+        #expect(plan.syncedDaemonKeys["proxy.port"] == "proxy_port")
+        #expect(plan.syncedDaemonKeys["bt.max_connections"] == "bt_max_connections")
+    }
+
+    @Test func generationTwoPreferenceKeysAreSyncedAndDefaultLocalKeysAreInTheCatalog() {
+        var plan = SettingsWritePlan()
+        plan.addPreference("desktop.notify_on_fail", .bool(true))
+        plan.addPreference("desktop.shortcuts.app", .object([:]))
+        #expect(plan.syncedPreferences.keys.contains("desktop.notify_on_fail"))
+        #expect(plan.syncedPreferences.keys.contains("desktop.shortcuts.app"))
+        let catalog = Set(SettingsCatalog.daemonSyncNames.values).union(SettingsCatalog.syncedPreferenceKeys)
+        #expect(SettingsCatalog.defaultLocalSyncKeys.isSubset(of: catalog))
+        #expect(SettingsCatalog.defaultLocalSyncKeys.count == 23)
+        // 凭据 / 站点请求头 / 端口 / SAM 地址 / 上报开关 / 多网卡 / CDN 加速网络 / 日志大小是硬排除，从不进目录。
+        for key in ["proxy_password", "site_request_headers", "bt_i2p_sam_host", "bt_i2p_sam_port", "bt_port_start", "bt_guard_report_enabled", "multi_nic_enabled", "cdn_crowd_enabled", "log_max_size_mb"] {
+            #expect(SettingsCatalog.daemonSyncNames[key] == nil, "\(key)")
+        }
+    }
+
+    @Test func siteRequestHeadersAreDeviceLocalDaemonText() throws {
+        let key = "site_request_headers"
+        let wire = #"[{"origin":"https://files.example.net","headers":{"X-Test":"one:  two"}}]"#
+        #expect(SettingsCatalog.defaultWire(key) == "")
+        #expect(SettingsCatalog.field(key)?.kind == .text)
+        #expect(!SettingsCatalog.isSynced(key))
+        let plan = try SettingsWritePlan.make([key: wire]).get()
+        #expect(plan.daemon == [key: wire])
+        #expect(plan.syncedPreferences.isEmpty && plan.localPreferences.isEmpty)
     }
 
     @Test func preferenceKeysSplitBetweenSyncedAndLocal() throws {
@@ -89,11 +177,21 @@ struct PreferencesProtocolTests {
         ])
     }
 
+    @Test func logLevelWritesOnlyLocalPreferences() throws {
+        let key = "diagnostics.log_level"
+        for level in ["auto", "debug", "info", "warn", "error"] {
+            let plan = try SettingsWritePlan.make([key: level]).get()
+            #expect(plan.localPreferences == [key: .string(level)])
+            #expect(plan.daemon.isEmpty && plan.syncedPreferences.isEmpty)
+        }
+        #expect(rejected(key, "trace"))
+    }
+
     @Test func mixedEditsSplitAcrossChannels() throws {
-        // 「开启多 CDN 并关闭代理」：cdn_multi_enabled 同步，proxy_mode 仅 daemon。
-        let plan = try SettingsWritePlan.make(["cdn_multi_enabled": "true", "proxy_mode": "none"]).get()
+        // 「开启多 CDN 并改 BT 端口」：cdn_multi_enabled 同步，bt_port_start 仅 daemon。
+        let plan = try SettingsWritePlan.make(["cdn_multi_enabled": "true", "bt_port_start": "6900"]).get()
         #expect(plan.syncedPreferences == ["download.cdn_multi_enabled": .bool(true)])
-        #expect(plan.daemon == ["proxy_mode": "none"])
+        #expect(plan.daemon == ["bt_port_start": "6900"])
         #expect(!plan.isEmpty)
     }
 
@@ -165,6 +263,9 @@ struct PreferencesProtocolTests {
         #expect(rejected("proxy_mode", "pac"))
         #expect(accepted("bt_mse_mode", "forced") == "forced")
         #expect(rejected("bt_mse_mode", "required"))
+        #expect(accepted("bt_piece_order", "sequential") == "sequential")
+        #expect(accepted("bt_piece_order", " rarest ") == "rarest")
+        #expect(rejected("bt_piece_order", "random"))
         #expect(accepted("bt_seed_then_action", "delete_files") == "delete_files")
         #expect(rejected("bt_seed_limit_operator", "xor"))
         #expect(accepted("appearance.theme_mode", "dark") == "dark")

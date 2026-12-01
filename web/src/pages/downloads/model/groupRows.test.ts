@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import type { GroupDto, TaskDto } from '../../../lib/rpc'
 import { CategoryIndex, builtinDefaults } from './categories'
 import { SELECTION_ALL } from './filters'
-import { buildVisibleRows, dirCollapseKey, dominantCategory, groupsMatchingQuery, keysInVisualSpan, selectGroupOnClick } from './groupRows'
+import { buildVisibleRows, contentBucket, dirCollapseKey, dominantCategory, groupRowsByDirectory, groupsMatchingQuery, keysInVisualSpan, selectGroupOnClick, selectedTaskViewsInOrder } from './groupRows'
 import type { BucketInfo, GroupFolderRow, VisibleRow, VisibleRowsInput } from './groupRows'
 import { RowEngine } from './rowEngine'
 import type { TaskRow } from './rowEngine'
@@ -81,10 +81,62 @@ const describeRow = (item: VisibleRow): string => {
       return `dir:${item.path}`
     case 'bucket':
       return `# ${item.label}`
+    case 'directory':
+      return `directory:${item.key}`
   }
 }
 
 const keys = (rows: readonly VisibleRow[]) => rows.map(describeRow)
+
+declare const Bun: { file(path: URL): { json(): Promise<unknown> } }
+
+test('content grouping recognises the same series titles as desktop', async () => {
+  // Read the shared fixture only at test time: the Docker Web build does not include crates/.
+  const cases = (await Bun.file(new URL('../../../../../crates/downloads/tests/fixtures/series_title_cases.json', import.meta.url)).json()) as [string, string | null][]
+  for (const [fileName, title] of cases) {
+    expect(contentBucket(row(fileName, { fileName }).view)?.label ?? null).toBe(title)
+  }
+})
+
+test('content grouping collapses recognized episodes independently of save directories', () => {
+  const rows = [
+    row('one', { fileName: '节目.S01E01.mp4' }),
+    row('two', { fileName: '[字幕组] 节目 S02E103.mp4', saveDir: '/elsewhere' }),
+    row('movie', { fileName: 'Movie.mp4' }),
+    row('other', { fileName: 'Other.S01E02.mp4' }),
+    row('lookalike', { fileName: 'Document AAS01E02.mp4' }),
+  ]
+  const bucketOf: VisibleRowsInput['bucketOf'] = (view, members) => members === null ? contentBucket(view) : null
+  expect(keys(build(rows, [], { bucketOf }).rows)).toEqual([
+    '# Other', 'l:other', '# 节目', 'l:one', 'l:two', 'l:movie', 'l:lookalike',
+  ])
+  const collapsed = build(rows, [], { bucketOf, collapsedBuckets: new Set(['content:local:节目']) })
+  expect(collapsed.sequence()).toEqual(['l:other', 'l:movie', 'l:lookalike'])
+})
+
+describe('directory row integration', () => {
+  test('directory headings wrap top-level tasks and collapse descendants without changing item identity', () => {
+    const visible = build([row('b', { saveDir: '/d/B' }), row('a', { saveDir: '/d/A' })], []).rows
+    const items = [
+      { path: '/d/B', root: '/d', scope: '', scope_label: '', count: 1 },
+      { path: '/d/A', root: '/d', scope: '', scope_label: '', count: 1 },
+    ]
+    const expanded = groupRowsByDirectory(visible, items, NONE)
+    const headers = expanded.filter((item) => item.type === 'directory')
+    expect(headers.map((item) => item.type === 'directory' ? item.path : '')).toEqual(['/d', '/d/A', '/d/B'])
+    expect(expanded.filter((item) => item.type === 'task').map((item) => item.key)).toEqual(['l:a', 'l:b'])
+    const source = visible.find((item) => item.type === 'task' && item.key === 'l:a')
+    if (!source || source.type !== 'task') throw new Error('missing source task')
+    source.view = { ...source.view, downloadedBytes: 42 }
+    const displayed = expanded.find((item) => item.type === 'task' && item.key === source.key)
+    if (!displayed || displayed.type !== 'task') throw new Error('missing displayed task')
+    expect(displayed.view.downloadedBytes).toBe(42)
+    const header = headers[0]
+    if (!header || header.type !== 'directory') throw new Error('missing directory header')
+    const collapsed = groupRowsByDirectory(visible, items, new Set([header.key]))
+    expect(collapsed).toEqual([{ ...header, collapsed: true }])
+  })
+})
 
 describe('merge position', () => {
   test('group proxy lands at the partition point of the top-level order; orphan / remote stay top-level', () => {
@@ -101,6 +153,16 @@ describe('merge position', () => {
     const built = build(rows, [group('pack', { name: 'm' })])
     // 代理名 "m" 排在 c.bin 之后、orphan.bin 之前；孤儿 groupId 与远程任务留在顶层。
     expect(keys(built.rows)).toEqual(['l:a', 'r:r1', 'l:c', 'g:pack', 'l:orphan', 'l:z'])
+    const selected = selectGroupOnClick(
+      { selected: new Set(['l:z', remote.key]), anchor: remote.key, multiSelect: true },
+      'pack', ['l:m1'], built.sequence(), { secondary: true, shift: false },
+    ).selected
+    expect(selectedTaskViewsInOrder(built.rows, rows, selected).map((view) => view.key))
+      .toEqual([remote.key, 'l:m1', 'l:z'])
+    const reversed = [...rows].reverse()
+    const reordered = build(reversed, [group('pack', { name: 'm' })], { compare: (a, b) => nameAsc(b, a) })
+    expect(selectedTaskViewsInOrder(reordered.rows, reversed, selected).map((view) => view.key))
+      .toEqual(['l:z', 'l:m1', remote.key])
     expect(built.visibleCount).toBe(6)
   })
 
@@ -185,6 +247,8 @@ describe('expansion and selection sequence', () => {
     expect(keys(built.rows)).toEqual(['# group', '# single', 'l:solo'])
     expect(built.rows[0]).toMatchObject({ count: 2, collapsed: true })
     expect(built.sequence()).toEqual(['l:solo'])
+    expect(selectedTaskViewsInOrder(built.rows, rows, new Set(['l:solo', 'l:deep'])).map((view) => view.key))
+      .toEqual(['l:solo', 'l:deep'])
   })
 
   test('type buckets can use the dominant member category for a group', () => {
