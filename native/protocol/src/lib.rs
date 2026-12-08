@@ -9,6 +9,7 @@ pub mod assistant;
 pub mod browser_extension;
 pub mod capture_link;
 pub mod cloud_notify;
+pub mod cloud_offline;
 pub mod cloud_theme;
 pub mod coalesce;
 pub mod daemon;
@@ -57,10 +58,10 @@ pub use task_activity::{
 };
 
 pub use agent::{
-    AgentLoginResult, AgentPreferencesDto, AgentPreferencesPatchResult, AgentSessionDto,
-    AuthVerificationDto, CUSTOM_CATEGORIES_PREF_KEY, CaptureCreateGroupParams,
-    CapturePreviewParams, CaptureResolveParams, CategoryRouteDto, CategoryRuleDto,
-    CloudConnectionDto, CloudConnectionState, CloudDevice, CloudEndpointDto,
+    AVATAR_SOURCE_MAX_BYTES, AgentLoginResult, AgentPreferencesDto, AgentPreferencesPatchResult,
+    AgentSessionDto, AuthVerificationDto, AvatarCrop, CUSTOM_CATEGORIES_PREF_KEY,
+    CaptureCreateGroupParams, CapturePreviewParams, CaptureResolveParams, CategoryRouteDto,
+    CategoryRuleDto, CloudConnectionDto, CloudConnectionState, CloudDevice, CloudEndpointDto,
     CloudEndpointSetParams, CloudOrder, CloudPlan, CloudPlanCampaign, CloudPlanCampaignStage,
     CloudProfile, CloudReferralCode, CloudReferralCodesResult, CloudReferralRecord,
     CloudReferralRecordsResult, CloudReferralRule, CloudReferralSummary,
@@ -76,16 +77,16 @@ pub use agent::{
     PlatformIntegrationDto, PlatformOpenPathParams, PlatformToggleParams,
     PlatformUrlProtocolParams, PluginFavoriteResultDto, PluginFavoriteSetRequest,
     PluginFavoritesDto, PowerAction, PowerArmParams, PowerLowSpeedCondition, PowerStatusDto,
-    PrivatePluginInstallRequest, PrivatePluginListDto, REMOTE_COMMAND_MANY_MAX, ReleaseNoteDto,
-    RemoteCommandAction, RemoteCommandFailure, RemoteCommandManyParams, RemoteCommandManyResult,
-    RemoteCommandParams, RemoteDispatchParams, RemoteDispatchResult, RemoteTaskDto,
-    RemoteTaskStatus, ShellStatusDto, SyncAcceptPendingParams, SyncBulkChangeDto, SyncBulkParams,
-    SyncBulkPlanDto, SyncCollectionPolicyDto, SyncCollectionPolicyParams, SyncDeletes,
-    SyncHistoryEntryDto, SyncHistoryRevertParams, SyncIncoming, SyncLocalOnlyParams,
-    SyncPendingDto, SyncPendingIdParams, SyncPendingKind, SyncPrefer, SyncScopeDto,
-    SyncScopeGroupDto, SyncScopeItemDto, SyncScopeItemKind, SyncScopeItemState, SyncStatusDto,
-    TrayUnavailableReason, UpdateCheckParams, UpdateFailure, UpdateInstallKind, UpdateManualReason,
-    UpdatePhase, UpdateStatusDto,
+    PrivatePluginInstallRequest, PrivatePluginListDto, ProfileAvatarSetParams,
+    REMOTE_COMMAND_MANY_MAX, ReleaseNoteDto, RemoteCommandAction, RemoteCommandFailure,
+    RemoteCommandManyParams, RemoteCommandManyResult, RemoteCommandParams, RemoteDispatchParams,
+    RemoteDispatchResult, RemoteTaskDto, RemoteTaskStatus, ShellStatusDto, SyncAcceptPendingParams,
+    SyncBulkChangeDto, SyncBulkParams, SyncBulkPlanDto, SyncCollectionPolicyDto,
+    SyncCollectionPolicyParams, SyncDeletes, SyncHistoryEntryDto, SyncHistoryRevertParams,
+    SyncIncoming, SyncLocalOnlyParams, SyncOutdatedDeviceDto, SyncPendingDto, SyncPendingIdParams,
+    SyncPendingKind, SyncPrefer, SyncScopeDto, SyncScopeGroupDto, SyncScopeItemDto,
+    SyncScopeItemKind, SyncScopeItemState, SyncStatusDto, TrayUnavailableReason, UpdateCheckParams,
+    UpdateFailure, UpdateInstallKind, UpdateManualReason, UpdatePhase, UpdateStatusDto,
 };
 pub use cloud_notify::{
     CLOUD_NOTIFY_EMAIL_MAX_ADDRESSES, CLOUD_NOTIFY_RECENT_DELIVERIES,
@@ -97,6 +98,12 @@ pub use cloud_notify::{
     CloudNotifyTelegramBindDto, CloudNotifyTelegramBindStatusDto,
     CloudNotifyTelegramBindStatusParams, CloudNotifyTestResult, CloudNotifyUsageDto, TaskNoticeDto,
     TaskNoticeTaskDto,
+};
+pub use cloud_offline::{
+    OfflineCreateParams, OfflineCreateResultDto, OfflineFetchParams, OfflineFetchResultDto,
+    OfflineFileDto, OfflineHttpRequestDto, OfflineListParams, OfflinePhase, OfflineQuotaDto,
+    OfflineSourceDto, OfflineSourceKind, OfflineTaskDto, OfflineTaskErrorDto, OfflineTaskIdParams,
+    OfflineTaskPageDto,
 };
 pub use cloud_theme::{
     CloudThemeContentDto, CloudThemeDto, CloudThemeGetParams, CloudThemeListDto, CloudThemeMineDto,
@@ -155,11 +162,12 @@ pub use daemon::{
     ProxyRouteResponse, ProxyRuleIssueDto, ProxyTestRequest, ProxyTestResponse, QueueDto,
     QueueOrderEntryDto, QueuePositionDto, QueueScheduleRequest, RenameTaskRequest,
     ReorderQueueRequest, RequestBody, ResolvePreviewRequest, ResolvePreviewResponse,
-    ResolveVariantOptionDto, ResultMessage, RssItemActionRequest, RssItemDto, RssSourceDto,
-    RssValidateRequest, RssValidateResponse, SELECTION_NO_DEADLINE, SeedLocalResultDto,
-    SegmentDetailDto, SelectionKind, SelectionOutcome, SelectionRequestDto, SelectionResolutionDto,
-    SetPluginEnabledRequest, SetTaskPiecePickingParams, SetTaskProxyParams, SetTaskSegmentsParams,
-    SettingFieldDto, SettingOptionDto, SetupRequest, SetupStatusResponse, SiteAuthCredentialDto,
+    ResolveSourceResponse, ResolveSourceUnsupported, ResolveVariantOptionDto, ResultMessage,
+    RssItemActionRequest, RssItemDto, RssSourceDto, RssValidateRequest, RssValidateResponse,
+    SELECTION_NO_DEADLINE, SeedLocalResultDto, SegmentDetailDto, SelectionKind, SelectionOutcome,
+    SelectionRequestDto, SelectionResolutionDto, SetPluginEnabledRequest,
+    SetTaskPiecePickingParams, SetTaskProxyParams, SetTaskSegmentsParams, SettingFieldDto,
+    SettingOptionDto, SetupRequest, SetupStatusResponse, SiteAuthCredentialDto,
     SiteAuthDeleteParams, SiteAuthEntryDto, SiteAuthGetParams, SiteAuthMatchParams,
     SiteAuthSaveRequest, StatsResponse, StorageProbeDto, StorageProbeFailure, StorageProbeRole,
     StorageProbeTarget, SystemProxyDto, TaskDto, TaskHashResult, TaskVerifyResult,

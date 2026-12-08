@@ -28,7 +28,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -51,6 +54,7 @@ import com.fluxdown.app.nav.LocalNavigator
 import com.fluxdown.app.nav.SettingsPage
 import com.fluxdown.app.shell.LocalAppContainer
 import com.fluxdown.app.shell.hostState
+import com.fluxdown.app.ui.RemoteAvatar
 import com.fluxdown.core.host.HostErrorCode
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.model.HostRef
@@ -171,7 +175,6 @@ internal fun AccountPage() {
 
     val optimistic = remember { OptimisticValues<String, Boolean>() }
     var syncingNow by remember { mutableStateOf(false) }
-    var ackingGeneration by remember { mutableStateOf(false) }
     var reconnecting by remember { mutableStateOf(false) }
     var syncError by remember { mutableStateOf<String?>(null) }
     val syncModel = remember(env) { SyncScopeModel(env, scope, haptics, overlays) }
@@ -203,7 +206,7 @@ internal fun AccountPage() {
     LaunchedEffect(sync.localOnlyKeys) { SyncRules.groups.forEach { optimistic.settle(scopeKey(it)) } }
     // 同步范围树（`agent.sync.scope`）：已登录且同步开启时读取，状态 / 待处理计数 / 本机专属键变化后刷新；
     // 旧主机（method-not-found）由 [SyncScopeModel.legacy] 回退内置分组表；同步关闭 / 登出清空。
-    LaunchedEffect(hostRef.id, loggedIn && sync.enabled, hasSync, readOnly, sync.revision, sync.pendingCount, sync.pendingGeneration, sync.localOnlyKeys) {
+    LaunchedEffect(hostRef.id, loggedIn && sync.enabled, hasSync, readOnly, sync.revision, sync.pendingCount, sync.localOnlyKeys) {
         if (loggedIn && sync.enabled && hasSync) {
             if (!readOnly) syncModel.load()
         } else {
@@ -326,23 +329,6 @@ internal fun AccountPage() {
         }
     }
 
-    fun ackGeneration() {
-        if (ackingGeneration) return
-        ackingGeneration = true
-        syncError = null
-        scope.launch {
-            try {
-                env.api().syncAckGeneration()
-                haptics.confirm()
-            } catch (e: HostException) {
-                syncError = env.error(e, AccountErrorContext.Sync)
-                haptics.reject()
-            } finally {
-                ackingGeneration = false
-            }
-        }
-    }
-
     fun toggleScope(group: SyncGroup, from: SyncGroupState) {
         val params = group.toggleParams(from)
         syncError = null
@@ -427,7 +413,7 @@ internal fun AccountPage() {
             flowItem(index++, gate, "profile") {
                 GlassSection {
                     custom(padded = true) {
-                        ProfileHeader(session, onCopyOriginId = ::copyOriginId)
+                        ProfileHeader(session, readOnly, onCopyOriginId = ::copyOriginId)
                     }
                     row(hasIcon = true) {
                         FluxListRow(
@@ -576,21 +562,23 @@ internal fun AccountPage() {
                 }
             }
             if (syncActive) {
-                if (sync.pendingGeneration != null) {
-                    flowItem(index++, gate, "syncNewContent") {
+                if (sync.newerAppVersion != null) {
+                    flowItem(index++, gate, "syncVersionNewer") {
                         FluxBanner(
-                            text = str(R.string.syncNewContentDesc),
-                            title = str(R.string.syncNewContentTitle),
-                            actions = {
-                                FluxButton(
-                                    text = str(R.string.syncNewContentConfirm),
-                                    onClick = ::ackGeneration,
-                                    variant = ButtonVariant.Primary,
-                                    size = ButtonSize.Xs,
-                                    loading = ackingGeneration,
-                                    enabled = !readOnly,
-                                )
-                            },
+                            text = str(R.string.syncVersionNewerDesc, "version" to sync.newerAppVersion),
+                            title = str(R.string.syncVersionNewerTitle),
+                        )
+                    }
+                }
+                if (sync.outdatedDevices.isNotEmpty()) {
+                    flowItem(index++, gate, "syncVersionOutdated") {
+                        val unknown = str(R.string.syncVersionUnknown)
+                        FluxBanner(
+                            text = str(
+                                R.string.syncVersionOutdatedDesc,
+                                "devices" to sync.outdatedDevices.joinToString(", ") { "${it.name} (${it.appVersion ?: unknown})" },
+                            ),
+                            title = str(R.string.syncVersionOutdatedTitle),
                         )
                     }
                 }
@@ -748,19 +736,33 @@ private fun HeroHeader() {
     }
 }
 
-/** 资料头：头像（昵称首字符）+ 显示名 + 套餐徽标 + Origin ID 胶囊（点按复制）。 */
+/** 资料头：头像（自定义头像，缺省回退昵称首字符；点按弹出更换 / 移除菜单）+ 显示名 + 套餐徽标 + Origin ID 胶囊（点按复制）。 */
 @Composable
-private fun ProfileHeader(session: AgentSessionDto, onCopyOriginId: (Long) -> Unit) {
+private fun ProfileHeader(session: AgentSessionDto, readOnly: Boolean, onCopyOriginId: (Long) -> Unit) {
     val c = FluxTheme.colors
     val t = FluxTheme.type
     val user = session.user
     val initial = AccountRules.avatarInitial(user)
+    val avatar = rememberAvatarController(readOnly)
+    var avatarBounds by remember { mutableStateOf(Rect.Zero) }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(64.dp).clip(CircleShape).background(c.accentLo), contentAlignment = Alignment.Center) {
-            if (initial != null) {
-                FluxText(initial, style = t.title, color = c.accentHi, maxLines = 1)
-            } else {
-                FluxIcon(FluxIcons.Cloud, null, size = 28.dp, tint = c.accentHi)
+        Box(
+            Modifier
+                .size(64.dp)
+                .clip(CircleShape)
+                .onGloballyPositioned { avatarBounds = it.boundsInRoot() }
+                .fluxPressable(
+                    onClick = { avatar.openMenu(avatarBounds, user.avatarUrl != null) },
+                    enabled = !readOnly && !avatar.busy,
+                    onClickLabel = str(R.string.accountAvatarChange),
+                ),
+        ) {
+            RemoteAvatar(user.avatarUrl, Modifier.fillMaxSize().background(c.accentLo)) {
+                if (initial != null) {
+                    FluxText(initial, style = t.title, color = c.accentHi, maxLines = 1)
+                } else {
+                    FluxIcon(FluxIcons.Cloud, null, size = 28.dp, tint = c.accentHi)
+                }
             }
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {

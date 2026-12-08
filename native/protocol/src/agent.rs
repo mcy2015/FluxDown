@@ -66,6 +66,10 @@ pub struct CloudUser {
     /// 账号是否设置了登录密码；旧版云端不下发时为 `None`（视为未知）。
     #[serde(default)]
     pub has_password: Option<bool>,
+    /// 头像的绝对地址（agent 已按 FluxCloud 服务地址解析）；未设置头像或旧版云端为 `None`。
+    /// 地址按内容寻址，内容变化即换地址，可长期缓存；加载失败时回退首字母头像。
+    #[serde(default)]
+    pub avatar_url: Option<String>,
 }
 
 /// 前向兼容的套餐权益集合。未知字段必须原样保留。
@@ -827,12 +831,27 @@ pub struct SyncStatusDto {
     /// 本设备不参与云同步的同步目录键（设备本地，不上云）。
     #[serde(default)]
     pub local_only_keys: Vec<String>,
-    /// 有尚未确认的同步目录新代次时为该代次号：UI 提示「同步新增内容」并调用 `agent.sync.ackGeneration`。
+    /// 同账号近 30 天活跃过、版本低于本机或未上报版本的其他设备：UI 提示升级这些设备。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outdated_devices: Vec<SyncOutdatedDeviceDto>,
+    /// 同账号近 30 天活跃过的其他设备里有版本高于本机时为其中最高的版本：UI 提示升级本机。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_generation: Option<u32>,
+    pub newer_app_version: Option<String>,
     /// 待处理项数量（见 `agent.sync.pending`）；UI 在同步页显示计数入口。
     #[serde(default)]
     pub pending_count: u32,
+}
+
+/// 版本落后于本机的同账号设备（见 [`SyncStatusDto::outdated_devices`]）。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SyncOutdatedDeviceDto {
+    /// 显示名（设备名为空时由 agent 回退为平台名），不为空。
+    pub name: String,
+    /// `None` = 旧客户端未上报版本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
 }
 
 /// `agent.sync.scope` 结果：按组列出同步项与集合成员。不含任何设置值（凭据 / 路径不经远端外流）。
@@ -928,6 +947,11 @@ pub struct SyncCollectionPolicyDto {
     /// 仅 RSS：同步来的订阅在此设备自动下载（关闭后 `autoDownload` 在本机恒为 false 且不回推）。
     #[serde(default = "default_true")]
     pub rss_auto_download: bool,
+    /// 同时同步凭据（RSS 地址令牌 / Cookie / 代理 / provider 配置，Webhook 地址 / 请求头 / 签名密钥，
+    /// 插件凭据类设置项；插件安装集合无凭据）。开启的设备上传本机凭据，其他设备收到即应用、无需补填；
+    /// 默认关。从开到关时清除云端该集合已保存的凭据。
+    #[serde(default)]
+    pub sync_credentials: bool,
 }
 
 impl Default for SyncCollectionPolicyDto {
@@ -936,6 +960,7 @@ impl Default for SyncCollectionPolicyDto {
             incoming: SyncIncoming::default(),
             deletes: SyncDeletes::default(),
             rss_auto_download: true,
+            sync_credentials: false,
         }
     }
 }
@@ -1273,6 +1298,32 @@ pub struct CloudEndpointSetParams {
     pub base_url: String,
 }
 
+/// `agent.profile.setAvatar` 源图片解码后的字节上限；agent 规范化为方形小图后再上传。
+pub const AVATAR_SOURCE_MAX_BYTES: usize = 10 * 1024 * 1024;
+
+/// `agent.profile.setAvatar` 参数：用户选择的原始图片（PNG / JPEG / WebP / GIF / BMP），标准 base64。
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileAvatarSetParams {
+    pub data: String,
+    /// 用户选定的正方形裁剪区域；缺省 = 居中裁出最大正方形。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<AvatarCrop>,
+}
+
+/// 头像裁剪区域，坐标系是按 EXIF 方向摆正后的源图：`x = 左边 / 宽`、`y = 上边 / 高`、
+/// `size = 边长 / min(宽, 高)`。三者须为有限数，`x`、`y` ∈ [0, 1)，`size` ∈ (0, 1]；
+/// agent 换算成像素后把区域夹回图内（吸收客户端的舍入误差）。
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AvatarCrop {
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+}
+
 /// agent 自有偏好设置及其原子版本。
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1341,6 +1392,10 @@ impl PendingCaptureDto {
 pub struct CaptureResolveParams {
     pub transaction_id: String,
     pub accepted: bool,
+    /// 不确认时：`true` = 没能接管（例如转交云端离线下载失败），记为 `failed`，浏览器扩展按失败
+    /// 回退；`false` = 用户拒绝，记为 `rejected`。确认时忽略。
+    #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
+    pub failed: bool,
     /// 即使目录等于捕获表单的预填分类目录，也显式禁用分类路由。
     #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
     pub disable_category_route: bool,

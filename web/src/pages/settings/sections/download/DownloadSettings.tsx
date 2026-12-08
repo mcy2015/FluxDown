@@ -34,7 +34,7 @@ import {
 import { CATEGORY_SAVE_DIR_HISTORY_PREF, SAVE_DIR_HISTORY_ENABLED_PREF, SAVE_DIR_HISTORY_PREF, readCategorySaveDirHistory, readSaveDirHistory } from '../../../../lib/saveDirHistory'
 import { RateLimitRow } from './RateLimitField'
 import { DirPickerDialog } from './DirPickerDialog'
-import { UserAgentRow } from './UserAgentField'
+import { SiteUserAgentRulesRow, UserAgentRow } from './UserAgentField'
 import { AutoCountRow } from './AutoCountRow'
 import { RetentionRow } from './RetentionRow'
 import { CategoriesGroup } from './CategoriesGroup'
@@ -78,6 +78,7 @@ export function DownloadSettings() {
         <>
           <SettingsSection title={t('settingsGroupAdvanced')}>
             <UserAgentRow />
+            <SiteUserAgentRulesRow />
             <Aria2OptionsEditor />
           </SettingsSection>
           <SiteRequestHeadersGroup disabled={readOnly} />
@@ -188,6 +189,7 @@ function FilesSections() {
       <SettingsSection title={t('settingsGroupFileHandling')}>
         <DaemonEnumRow configKey="file_exists_behavior" titleKey="fileExistsBehavior" descKey="fileExistsBehaviorDesc" labelPrefix="fileExists" />
         <DaemonSwitchRow configKey="use_server_time" titleKey="useServerTime" descKey="useServerTimeDesc" />
+        <DaemonEnumRow configKey="media_output_container" titleKey="mediaOutputContainer" descKey="mediaOutputContainerDesc" labelPrefix="mediaOutputContainer" />
         <DaemonSwitchRow configKey="hash_after_download" titleKey="hashAfterDownload" descKey="hashAfterDownloadDesc" />
         <DaemonEnumRow configKey="hash_algorithm" titleKey="hashAlgorithm" descKey="hashAlgorithmDesc" labels={HASH_ALGORITHM_LABELS} />
       </SettingsSection>

@@ -437,12 +437,16 @@ async fn run_agent(
     } else {
         // NMH 需要实时速度（扩展弹窗）：自持一个任务事件泵，与网关的泵互不依赖。
         let task_events = crate::task_events::TaskEventHub::spawn(&events);
+        let sniff_base = cloud_api.clone();
         let nmh = crate::nmh::NmhService::new(daemon.clone(), capture.clone())
             .with_task_events(task_events)
             .with_sniff_rules(Arc::new(crate::sniff_rules::SniffRuleStore::new(
                 store.data_dir().join("sniff-rules"),
                 crate::egress::Egress::daemon(daemon.clone()),
-            )));
+                // 每次拉取现取地址：调试构建改了 FluxCloud 端点后立即跟随。
+                Arc::new(move || sniff_base.endpoint().base_url),
+            )))
+            .with_cloud(cloud_api.clone());
         let nmh_cancel = cancel.clone();
         let (endpoint_ready, endpoint_live) = tokio::sync::oneshot::channel();
         // 浏览器扩展靠 NMH 注册找到中继：端点开始监听后再按归属规则自愈，并存安装的中继
@@ -506,6 +510,14 @@ async fn run_agent(
         events.clone(),
         cancel.clone(),
     ));
+    let offline = Arc::new(crate::offline::OfflineService::new(
+        cloud_api.clone(),
+        daemon.clone(),
+        events.clone(),
+        shared_state.clone(),
+        store.clone(),
+    ));
+    let offline_task = tokio::spawn(offline.clone().run(cancel.clone()));
     let cloud = Arc::new(cloud_api);
     let gateway = GatewayService::new(
         daemon.clone(),
@@ -533,7 +545,8 @@ async fn run_agent(
     .with_server_mode(server.is_some())
     .with_logging_dir(paths.daemon_data_dir.clone())
     .with_link(link.clone())
-    .with_assistant(assistant.clone());
+    .with_assistant(assistant.clone())
+    .with_offline(offline);
     let gateway_service = Arc::new(gateway);
     // 助手的本机工具经网关调用 daemon / agent；账号登出 / 切换时由它的后台循环清空状态。
     assistant.attach_tools(gateway_service.clone());
@@ -661,6 +674,7 @@ async fn run_agent(
         ("CDN", cdn_task),
         ("BT guard", bt_guard_task),
         ("cloud notify", notify_task),
+        ("offline downloads", offline_task),
         ("assistant", assistant_task),
         ("cloud sync", sync_task),
         ("remote tasks", remote_task),

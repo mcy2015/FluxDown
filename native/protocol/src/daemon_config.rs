@@ -59,6 +59,9 @@ pub const PROXY_MODES: &[&str] = &["none", "system", "manual", "auto"];
 pub const PROXY_TYPES: &[&str] = &["http", "https", "socks4", "socks5"];
 /// 文件哈希算法（`hash_algorithm`、`daemon.task.hash`、任务 `fileHash` 的 `algo`）。
 pub const HASH_ALGORITHMS: &[&str] = &["md5", "sha1", "sha256", "sha512"];
+/// HLS / DASH 收尾的输出容器偏好（`media_output_container`）：自动（MP4，装不下时 MKV）/
+/// MP4 / MKV / 原始格式（不转封装）。插件 `remux` 拦截阶段可按任务覆盖。
+pub const MEDIA_OUTPUT_CONTAINERS: &[&str] = &["auto", "mp4", "mkv", "original"];
 
 /// 单任务连接（线程）数上限：设置、队列默认值与新建任务共用；
 /// 与引擎 `segment_coordinator::MAX_SEGMENTS` 保持一致。
@@ -156,7 +159,13 @@ pub const DAEMON_CONFIG_FIELDS: &[DaemonConfigField] = &[
         DaemonConfigKind::Enum(HASH_ALGORITHMS),
         "sha256",
     ),
+    field(
+        "media_output_container",
+        DaemonConfigKind::Enum(MEDIA_OUTPUT_CONTAINERS),
+        "mp4",
+    ),
     field("global_user_agent", DaemonConfigKind::Text, ""),
+    field("site_user_agent_rules", DaemonConfigKind::Text, ""),
     field("default_queue_id", DaemonConfigKind::Text, ""),
     field("domain_conn_caps", DaemonConfigKind::ReadOnly, ""),
     // 数据纪元：建库时生成的随机 id，换库 / 重置数据目录后改变；云同步据此丢弃旧观察基线。

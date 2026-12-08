@@ -14,12 +14,13 @@ use fluxdown_protocol::{
 use fluxdown_ui_components::toast;
 use fluxdown_ui_downloads::{
     DownloadsCommand, DownloadsPort, NewDownloadContext, NewDownloadSubmission, NewDownloadView,
-    SubmissionHooks, SubmitNotice, new_download_context_from_snapshot, new_download_targets,
-    run_submission,
+    OfflineItem, SubmissionHooks, SubmitNotice, new_download_context_from_snapshot,
+    new_download_targets, run_submission,
 };
 use fluxdown_ui_i18n::keys;
+use fluxdown_ui_offline::OfflineLink;
 use fluxdown_ui_shell::{AuxiliaryWindowView, auxiliary_window_options};
-use gpui::{App, AppContext as _, Global, WeakEntity, px, size};
+use gpui::{App, AppContext as _, Global, WeakEntity, WindowBounds, px, size};
 use gpui_component::{Root, WindowExt as _};
 
 use crate::{
@@ -27,11 +28,13 @@ use crate::{
     downloads_port::AgentDownloadsPort,
     lifecycle,
     session::{SessionSignal, agent_body},
-    windows::{RememberedWindow, WindowKey, WindowRegistry},
+    windows::{WindowKey, WindowRegistry},
 };
 
-const NEW_DOWNLOAD_WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(640.), px(530.));
-const NEW_DOWNLOAD_WINDOW_MIN_SIZE: gpui::Size<gpui::Pixels> = size(px(560.), px(440.));
+/// 初始尺寸；打开后高度由表单按内容贴合（`new_download/window_fit.rs`）。
+const NEW_DOWNLOAD_WINDOW_SIZE: gpui::Size<gpui::Pixels> = size(px(620.), px(380.));
+/// 最小高度只需容纳标题栏 + 链接框 + 保存目录 + 页脚，留给贴合收缩的空间。
+const NEW_DOWNLOAD_WINDOW_MIN_SIZE: gpui::Size<gpui::Pixels> = size(px(540.), px(300.));
 
 /// 外部捕获派发状态：当前表单 + 已交给表单的事务（agent 移除前不重复追加，
 /// 关窗忽略后也不会因列表尚未刷新而重开）；另缓存设备名册，随事件推给已打开的表单。
@@ -365,26 +368,37 @@ fn sync_duplicate_hint(cx: &mut App, event: Option<&DaemonEvent>) {
     }
 }
 
-/// 把最新设备名册（在线状态 / 默认目录 / 设备增减）推给已打开的新建下载表单。
-fn sync_targets(cx: &mut App) {
-    let (form, targets) = {
-        let dispatch = cx.global::<CaptureDispatch>();
-        (
-            dispatch.form.as_ref().and_then(WeakEntity::upgrade),
-            new_download_targets(
-                &dispatch.cloud_devices,
-                &dispatch.linked_devices,
-                dispatch.agent_current && dispatch.cloud_connected,
-                dispatch.agent_current,
-            ),
-        )
+/// 「下载到」可选云端离线下载：agent 通告了离线能力且已登录 FluxCloud（套餐是否开通由云端在
+/// 提交时判定，失败原因在离线下载页的提示里）。
+fn offline_available(cx: &App) -> bool {
+    Desktop::global(cx).offline_supported
+        && cx
+            .try_global::<CaptureDispatch>()
+            .is_some_and(|dispatch| dispatch.agent_current && dispatch.cloud_user.is_some())
+}
+
+/// 把最新设备名册（在线状态 / 默认目录 / 设备增减）与离线下载可用性推给已打开的新建下载表单。
+pub(crate) fn sync_targets(cx: &mut App) {
+    let offline = offline_available(cx);
+    let Some(dispatch) = cx.try_global::<CaptureDispatch>() else {
+        return;
     };
+    let form = dispatch.form.as_ref().and_then(WeakEntity::upgrade);
+    let targets = new_download_targets(
+        &dispatch.cloud_devices,
+        &dispatch.linked_devices,
+        dispatch.agent_current && dispatch.cloud_connected,
+        dispatch.agent_current,
+    );
     let (Some(form), Some(handle)) = (form, WindowRegistry::handle(cx, &WindowKey::NewDownload))
     else {
         return;
     };
     if let Err(error) = handle.update(cx, |_, window, cx| {
-        form.update(cx, |form, cx| form.set_targets(targets, window, cx));
+        form.update(cx, |form, cx| {
+            form.set_targets(targets, window, cx);
+            form.set_offline_available(offline, window, cx);
+        });
     }) {
         log::debug!("view or window released before lifecycle update: {error:#}");
     }
@@ -466,7 +480,8 @@ fn sync_captures(cx: &mut App, pending: &[PendingCaptureDto]) {
     open_with(cx, context, fresh);
 }
 
-fn open_with(cx: &mut App, context: NewDownloadContext, captures: Vec<PendingCaptureDto>) {
+fn open_with(cx: &mut App, mut context: NewDownloadContext, captures: Vec<PendingCaptureDto>) {
+    context.offline_available = offline_available(cx);
     let initial_urls = context.initial_urls.clone();
     let desktop = Desktop::global(cx);
     let translator = desktop.translator.clone();
@@ -478,26 +493,37 @@ fn open_with(cx: &mut App, context: NewDownloadContext, captures: Vec<PendingCap
         .is_some_and(|snapshot| snapshot.daemon_connected);
     let title = translator.read(cx).text(keys::NEW_DOWNLOAD).to_owned();
     let mut options = auxiliary_window_options(title);
-    options.display_id = WindowRegistry::main_display_id(cx);
-    options.window_min_size = Some(NEW_DOWNLOAD_WINDOW_MIN_SIZE);
-    options.is_resizable = true;
-    WindowRegistry::restore_bounds(
-        RememberedWindow::NewDownload,
-        &mut options,
+    if cfg!(windows) {
+        options.kind = gpui::WindowKind::Floating;
+    }
+    // 每次都在桌面正中打开（主窗口所在显示器，无主窗口时为主显示器），不记忆位置与尺寸：
+    // 高度随后由表单贴合内容，宽度固定为默认值。
+    let (display_id, bounds) = WindowRegistry::place_centered_on_display(
         NEW_DOWNLOAD_WINDOW_SIZE,
+        Some(NEW_DOWNLOAD_WINDOW_MIN_SIZE),
         cx,
     );
+    options.display_id = display_id;
+    options.window_bounds = Some(WindowBounds::Windowed(bounds));
+    options.window_min_size = Some(NEW_DOWNLOAD_WINDOW_MIN_SIZE);
+    options.is_resizable = true;
 
     let handle =
         WindowRegistry::open_or_focus(cx, WindowKey::NewDownload, options, move |window, cx| {
             let port = Arc::new(AgentDownloadsPort::new(client.clone()));
             let submit_port = Arc::clone(&port);
+            let offline_port = Arc::clone(&port);
             let on_submit = Rc::new(
                 move |submission, _window: &mut gpui::Window, cx: &mut App| {
                     submit(submission, &submit_port, cx);
                 },
             );
             let form_port: Arc<dyn DownloadsPort> = port.clone();
+            let on_offline_submit = Rc::new(
+                move |items: Vec<OfflineItem>, _window: &mut gpui::Window, cx: &mut App| {
+                    submit_offline(items, &offline_port, cx);
+                },
+            );
             let form = cx.new(|cx| {
                 NewDownloadView::new(
                     translator.clone(),
@@ -508,6 +534,7 @@ fn open_with(cx: &mut App, context: NewDownloadContext, captures: Vec<PendingCap
                     window,
                     cx,
                 )
+                .with_offline_submit(on_offline_submit)
             });
             if !captures.is_empty() {
                 form.update(cx, |form, cx| form.add_captures(captures, window, cx));
@@ -521,16 +548,9 @@ fn open_with(cx: &mut App, context: NewDownloadContext, captures: Vec<PendingCap
             dispatch.provisional = provisional;
             let window_view = cx.new(|cx| {
                 AuxiliaryWindowView::new(translator, keys::NEW_DOWNLOAD, form.into(), cx)
+                    .content_paints_panes()
             });
-            let root = cx.new(|cx| Root::new(window_view, window, cx));
-            WindowRegistry::persist_bounds(
-                RememberedWindow::NewDownload,
-                client,
-                &root,
-                window,
-                cx,
-            );
-            root
+            cx.new(|cx| Root::new(window_view, window, cx))
         });
     // 菜单入口与外部捕获都是需要用户立即处理的操作：macOS 后台时也要将窗口及应用置前。
     if let Some(handle) = handle {
@@ -561,11 +581,27 @@ fn open_with(cx: &mut App, context: NewDownloadContext, captures: Vec<PendingCap
 
 /// 表单关闭时仍未确认的捕获：逐条忽略，界面退出前等它们送达 agent。
 fn ignore_captures(captures: Vec<PendingCaptureDto>, port: &AgentDownloadsPort, cx: &mut App) {
-    for capture in captures {
+    let transactions = captures
+        .into_iter()
+        .map(|capture| capture.transaction_id)
+        .collect();
+    ignore_transactions(transactions, false, port, cx);
+}
+
+/// 忽略一组捕获事务（`accepted: false`），界面退出前等它们送达 agent。`failed` = 没能接管
+/// （扩展按失败回退），否则按用户拒绝记。
+fn ignore_transactions(
+    transactions: Vec<String>,
+    failed: bool,
+    port: &AgentDownloadsPort,
+    cx: &mut App,
+) {
+    for transaction_id in transactions {
         let ignore = port.execute(DownloadsCommand::CaptureResolve(Box::new(
             CaptureResolveParams {
-                transaction_id: capture.transaction_id,
+                transaction_id,
                 accepted: false,
+                failed,
                 disable_category_route: true,
                 request: None,
             },
@@ -579,6 +615,40 @@ fn ignore_captures(captures: Vec<PendingCaptureDto>, port: &AgentDownloadsPort, 
         });
         lifecycle::keep_alive(cx, task).detach();
     }
+}
+
+/// 「下载到 → 云端离线下载」：交给主窗口离线下载页新建（结果与失败原因在主窗口提示）；
+/// 没有主窗口时先打开它。主窗口始终打不开时，条目带的外部捕获不会再有人处理，这里忽略它们。
+fn submit_offline(items: Vec<OfflineItem>, port: &AgentDownloadsPort, cx: &mut App) {
+    let offline = |cx: &App| {
+        Desktop::global(cx)
+            .main_offline
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+    };
+    let view = match offline(cx) {
+        Some(view) => Some(view),
+        None => {
+            crate::windows::main::reveal(cx);
+            offline(cx)
+        }
+    };
+    let Some(view) = view else {
+        log::error!("offline download submission dropped: main window unavailable");
+        let captures = items.into_iter().filter_map(|item| item.capture_id);
+        ignore_transactions(captures.collect(), true, port, cx);
+        return;
+    };
+    let links = items
+        .into_iter()
+        .map(|item| OfflineLink {
+            url: item.url,
+            name: item.file_name,
+            request: item.request,
+            capture_id: item.capture_id,
+        })
+        .collect();
+    view.update(cx, |view, cx| view.create_links(links, cx));
 }
 
 /// 执行提交：有主窗口时经下载页（失败进横幅），否则直接走 agent 端口；完成后在主窗口

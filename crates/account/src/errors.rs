@@ -80,6 +80,7 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         ErrorReason::MailNotConfigured => "errReasonMailNotConfigured",
         ErrorReason::DeviceLimit => "accountErrorDeviceLimit",
         ErrorReason::OnlineDeviceLimit => "cloudSyncErrorOnlineLimit",
+        ErrorReason::StorageUnavailable => "accountAvatarUnavailable",
         ErrorReason::DeviceUntrusted => {
             if context == ErrorContext::Sync {
                 "cloudSyncErrorDeviceUntrusted"
@@ -145,6 +146,15 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::CloudThemePendingLimit
         | ErrorReason::CloudThemeNameTaken
         | ErrorReason::CloudThemeTooSimilar
+        | ErrorReason::OfflineDisabled
+        | ErrorReason::OfflineQuotaExceeded
+        | ErrorReason::OfflineSourceInvalid
+        | ErrorReason::OfflineSourceUnsupported
+        | ErrorReason::OfflineDeliveryUnavailable
+        | ErrorReason::OfflineContentBlocked
+        | ErrorReason::OfflineNotReady
+        | ErrorReason::OfflineDeliveryMonthlyExceeded
+        | ErrorReason::OfflineDeliveryDailyExceeded
         | ErrorReason::MarketUnreachable
         | ErrorReason::MarketIndexInvalid
         | ErrorReason::MarketIndexRollback

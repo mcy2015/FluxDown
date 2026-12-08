@@ -48,6 +48,8 @@ const TABLE_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 type Socket = WebSocketStream<AgentStream>;
 
 pub enum AgentClientEvent {
+    /// 握手里 agent 通告的能力（`system.hello.capabilities`）：先于同次连接的 `Snapshot` 到达。
+    Capabilities(Vec<String>),
     /// 连接 / 重连后的全量快照（带 `epoch`/`sequence` 游标）。
     Snapshot(Box<Snapshot>),
     Event(Box<EventFrame>),
@@ -316,6 +318,23 @@ impl AgentClient {
         });
         Box::pin(async move { receive.await.map_err(|_| unavailable_error())? })
     }
+
+    /// 取回账户头像字节（FluxCloud 公开地址）；调用方丢弃 future 即取消请求。
+    pub(crate) fn avatar_image(&self, url: String) -> AgentFuture<Vec<u8>> {
+        let (mut send, receive) = oneshot::channel();
+        self.runtime.spawn(async move {
+            tokio::select! {
+                biased;
+                () = send.closed() => {}
+                result = fetch_avatar_image(&url) => {
+                    if send.send(result).is_err() {
+                        log::trace!("avatar image result receiver was dropped");
+                    }
+                }
+            }
+        });
+        Box::pin(async move { receive.await.map_err(|_| unavailable_error())? })
+    }
 }
 
 async fn fetch_rss_image(
@@ -327,6 +346,51 @@ async fn fetch_rss_image(
     let index = index.to_string();
     let query = [("sourceId", source_id), ("guid", guid), ("index", &index)];
     fetch_agent_png(config, "/api/web/rss-images", &query, 512 * 1024).await
+}
+
+/// 头像响应体上限；云端限制上传 ≤ 1 MiB，agent 另会缩到 ≤ 256px，这里留足余量。
+const AVATAR_IMAGE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// 取回 FluxCloud 头像：公开的内容寻址地址，不带任何凭据，不跟随重定向。
+async fn fetch_avatar_image(url: &str) -> Result<Vec<u8>, RpcErrorData> {
+    static CLIENT: LazyLock<Result<reqwest::Client, ()>> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|_| ())
+    });
+    let url = reqwest::Url::parse(url).map_err(|_| protocol_error())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(protocol_error());
+    }
+    let client = CLIENT.as_ref().map_err(|_| unavailable_error())?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| unavailable_error())?;
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|length| length > AVATAR_IMAGE_MAX_BYTES as u64)
+    {
+        return Err(protocol_error());
+    }
+    let mut body = Vec::with_capacity(
+        response
+            .content_length()
+            .map_or(16 * 1024, |length| length as usize),
+    );
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|_| unavailable_error())?;
+        if body.len().saturating_add(chunk.len()) > AVATAR_IMAGE_MAX_BYTES {
+            return Err(protocol_error());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 async fn fetch_plugin_image(
@@ -505,7 +569,7 @@ async fn run_client(
             no_bearer.reset();
         }
         match result {
-            Ok((socket, snapshot, buffered)) => {
+            Ok((socket, snapshot, buffered, capabilities)) => {
                 attempt = 0;
                 failure_reported = false;
                 next_http_upgrade_launch = Instant::now();
@@ -523,6 +587,13 @@ async fn run_client(
                     ),
                     SnapshotBody::Daemon(_) => (0, None),
                 };
+                if events
+                    .send(AgentClientEvent::Capabilities(capabilities))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 if events
                     .send(AgentClientEvent::Snapshot(Box::new(snapshot)))
                     .await
@@ -960,7 +1031,7 @@ async fn connect(
     connect_timeout: Duration,
     handshake_timeout: Duration,
     reject_outdated: bool,
-) -> Result<(Socket, Snapshot, Vec<EventFrame>), ConnectError> {
+) -> Result<(Socket, Snapshot, Vec<EventFrame>, Vec<String>), ConnectError> {
     // IPC 端点上的 401 说明对端不是本数据目录的 agent（名字被占或推导不一致）：改走 TCP。
     // 其余结果（含版本不兼容、握手超时）都是本机 agent 的真实应答，原样返回。
     if let Some((request, stream)) = dial_ipc(config).await {
@@ -1000,7 +1071,7 @@ async fn handshake(
     request: Request,
     stream: AgentStream,
     reject_outdated: bool,
-) -> Result<(Socket, Snapshot, Vec<EventFrame>), ConnectError> {
+) -> Result<(Socket, Snapshot, Vec<EventFrame>, Vec<String>), ConnectError> {
     let transport = stream.transport();
     let mut socket = upgrade(request, stream).await?;
     let mut buffered = Vec::new();
@@ -1050,7 +1121,7 @@ async fn handshake(
         return Err(ConnectError::Fatal(protocol_error()));
     }
     log::info!("agent session established over {transport}");
-    Ok((socket, snapshot, buffered))
+    Ok((socket, snapshot, buffered, service.capabilities))
 }
 
 /// 连接正常结束的原因；`Err(())` 表示断线（需重连）。

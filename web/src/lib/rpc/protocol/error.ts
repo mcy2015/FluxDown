@@ -112,10 +112,20 @@ export type ErrorReason =
   | 'cloudThemePendingLimit'
   | 'cloudThemeNameTaken'
   | 'cloudThemeTooSimilar'
+  | 'offlineDisabled'
+  | 'offlineQuotaExceeded'
+  | 'offlineSourceInvalid'
+  | 'offlineDeliveryUnavailable'
+  | 'offlineContentBlocked'
+  | 'offlineNotReady'
+  | 'offlineSourceUnsupported'
+  | 'offlineDeliveryMonthlyExceeded'
+  | 'offlineDeliveryDailyExceeded'
   | 'subscriptionConflict'
   | 'syncInvalidHeaders'
   | 'syncCredentialRequired'
   | 'syncFeatureMissing'
+  | 'storageUnavailable'
   | 'unknown';
 
 /** Safe plugin diagnostics mirrored from `fluxdown_protocol::PluginFailureDetail`. */

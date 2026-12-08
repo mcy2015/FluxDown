@@ -140,6 +140,7 @@ object HostMethod {
     const val daemonPluginViewKeepalive = "daemon.plugin.view.keepalive"
     const val daemonPluginCommand = "daemon.plugin.command"
     const val daemonPluginInvoke = "daemon.plugin.invoke"
+    const val daemonPluginResolveSource = "daemon.plugin.resolveSource"
     const val daemonPluginPageInvoke = "daemon.plugin.pageInvoke"
     const val daemonComponentGet = "daemon.component.get"
     const val daemonComponentListVersions = "daemon.component.listVersions"
@@ -204,6 +205,8 @@ object HostMethod {
     const val agentProfileCheckOriginId = "agent.profile.checkOriginId"
     const val agentProfileChangeOriginId = "agent.profile.changeOriginId"
     const val agentProfileChangeNickname = "agent.profile.changeNickname"
+    const val agentProfileSetAvatar = "agent.profile.setAvatar"
+    const val agentProfileClearAvatar = "agent.profile.clearAvatar"
     const val agentProfileSendPasswordCode = "agent.profile.sendPasswordCode"
     const val agentProfileChangePassword = "agent.profile.changePassword"
     const val agentProfileSendDeleteCode = "agent.profile.sendDeleteCode"
@@ -225,8 +228,6 @@ object HostMethod {
     const val agentSyncNow = "agent.sync.now"
     /** `SyncLocalOnlyParams` → `SyncStatusDto`：把同步目录键设为本设备专属 / 恢复同步。 */
     const val agentSyncSetLocalOnly = "agent.sync.setLocalOnly"
-    /** 无参 → `SyncStatusDto`：确认当前同步目录代次；第 2 代新项随后按各自默认范围参与同步。 */
-    const val agentSyncAckGeneration = "agent.sync.ackGeneration"
     /** 无参 → `SyncScopeDto`：同步范围树（组 → 项 → 成员），不含设置值。旧主机没有此方法（`Unsupported`）→ 回退内置分组表。 */
     const val agentSyncScope = "agent.sync.scope"
     /** `SyncCollectionPolicyParams` → `SyncStatusDto`：集合的入站 / 删除策略。 */

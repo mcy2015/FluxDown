@@ -37,8 +37,9 @@ YouTube 同时灰度多个播放器构建。24 小时内缓存过的播放器直
 
 ## 清晰度与格式
 
-- 每个清晰度挑一个最佳视频轨，配同容器的音频轨：MP4 视频配 M4A（AAC），WebM 视频配 WebM（Opus）；容器对不上时落成 MKV。分离轨优先于音画合一格式，原画优先于 AI 超分，多音轨视频优先原声。
-- 「编码偏好」：兼容优先时同一清晰度先选 H.264，画质优先时先选 AV1 / VP9。
+- 每个清晰度挑一个最佳视频轨，配同容器的音频轨：MP4 视频配 M4A（AAC），WebM 视频配 WebM（Opus）；容器对不上时建议名落成 MKV。分离轨优先于音画合一格式，原画优先于 AI 超分，多音轨视频优先原声。
+- 分离轨由 FluxDown 合并，最终文件格式按下载设置「视频流输出格式」：选 MP4 / MKV 时选择框里的容器与文件扩展名由 FluxDown 改写成该格式，选「自动」时下载完成后才确定。所以视频档标签只写清晰度与编码，不写容器；「仅音频」是直接下载，标签里的 M4A / WebM 即真实格式。
+- 「编码偏好」只决定选哪条流（兼容优先时同一清晰度先选 H.264 + AAC，画质优先时先选 AV1 / VP9），与输出格式互不影响。
 - 「清晰度」设为「每次询问」时，新建任务弹框列出各清晰度与「仅音频」，60 秒未选按最高画质；其余选项直接下载不超过该高度的最高档。播放列表条目从不弹框，规格取清单条目的首个规格（即设置里的清晰度，「每次询问」视为最高画质）。
 - 交给引擎的大小只用 `contentLength`（准确值）；音画合一格式没有准确大小时报 0，引擎边下边确认长度。
 
@@ -50,7 +51,7 @@ YouTube 同时灰度多个播放器构建。24 小时内缓存过的播放器直
 
 ## 浏览器扩展规则（`rules.json`）
 
-插件启用且已授权时，规则随 plugin 层同步到扩展（id 改写为 `plugin.fluxdown.youtube-down.*`）。plugin 层只经本机 NMH 下发：扩展以远程模式连接 NAS，或在 Android 上运行时收不到这些规则，所以前两条另有同义的官方规则（规则仓 `rules/official/youtube.json` 的 `official.youtube.{ignore-googlevideo,watch-page}`，随扩展官方包快照分发）：
+插件启用且已授权时，规则随 plugin 层同步到扩展（id 改写为 `plugin.fluxdown.youtube-down.*`）。plugin 层只经本机 NMH 下发：扩展以远程模式连接 NAS，或在 Android 上运行时收不到这些规则，所以前两条另有同义的官方规则（FluxCloud 官方规则集 `youtube`——管理后台「嗅探规则 → 官方规则」维护——的 `official.youtube.{ignore-googlevideo,watch-page}`；官方包发布后用 `bun scripts/sniff-rules/sync-cloud.ts seed` 刷新随扩展打包的快照）：
 
 |规则|作用|
 |---|---|
